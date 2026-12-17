@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Tests for lutris-retroarch-history.py (stdlib unittest, temp dirs only).
+
+Run: python3 -m unittest test_lutris_retroarch_history -v
+Optionally point RA_HISTORY_FIXTURE at a real content_history.lpl to also
+exercise the script against it (read-only; all writes go to temp dirs).
+"""
+
+import importlib.util
+import json
+import os
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "lutris-retroarch-history.py"
+
+spec = importlib.util.spec_from_file_location("lrh", SCRIPT)
+lrh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lrh)
+
+SAMPLE_ITEMS = [
+    {
+        "path": "/run/media/salve/writable/segacade/lastbrnx.zip",
+        "label": "",
+        "core_path": "/home/salve/.config/retroarch/cores/mame_libretro.so",
+        "core_name": "Arcade (MAME)",
+        "crc32": "",
+        "db_name": "",
+    },
+    {
+        "path": "/run/media/salve/writable/segacade/lastbrnx.zip",
+        "label": "",
+        "core_path": "/home/salve/.config/retroarch/cores/mame2003_plus_libretro.so",
+        "core_name": "Arcade (MAME 2003-Plus)",
+        "crc32": "",
+        "db_name": "",
+    },
+    {
+        "path": "/home/salve/Downloads/Sega_Rally_Revo_USA_PSP.7z#Sega_Rally_Revo_USA_PSP.iso",
+        "label": "",
+        "core_path": "/home/salve/.config/retroarch/cores/ppsspp_libretro.so",
+        "core_name": "Sony - PlayStation Portable (PPSSPP)",
+        "crc32": "",
+        "db_name": "Sony - PlayStation Portable",
+    },
+    {
+        "path": "/run/media/salve/writable/dreamcast/[CDI] Virtua Fighter 3tb (US)[RDC]/Virtua Fighter 3tb (US)[RDC].cdi",
+        "label": "",
+        "core_path": "/home/salve/.config/retroarch/cores/flycast_libretro.so",
+        "core_name": "Sega - Dreamcast/Naomi (Flycast)",
+        "crc32": "",
+        "db_name": "Sega - Dreamcast|Sega - Naomi|Sega - Naomi 2|Atomiswave",
+    },
+    {
+        "path": "/games/labelled.zip",
+        "label": "My Labelled Game (1999)",
+        "core_path": "/cores/test_libretro.so",
+        "core_name": "Test (Core)",
+        "crc32": "",
+        "db_name": "",
+    },
+    {
+        "path": "/games/no-core.zip",
+        "label": "",
+        "core_path": "DETECT",
+        "core_name": "",
+        "crc32": "",
+        "db_name": "",
+    },
+]
+
+
+def write_lpl(path: Path, items):
+    path.write_text(json.dumps({"version": "1.5", "items": items}), encoding="utf-8")
+
+
+class SyncTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.lpl = root / "content_history.lpl"
+        self.data = root / "lutris-data"
+        self.config = root / "lutris-config"
+        self.state = root / "state.json"
+        write_lpl(self.lpl, SAMPLE_ITEMS)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_sync(self, *extra):
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--init-db",
+            *extra,
+        ]
+        return lrh.main(argv)
+
+    def games(self):
+        conn = sqlite3.connect(self.data / "pga.db")
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute("SELECT * FROM games ORDER BY id")]
+        conn.close()
+        return rows
+
+    def test_create_and_idempotent(self):
+        self.assertEqual(self.run_sync(), 0)
+        games = self.games()
+        # 6 items, one DETECT-core skipped -> 5 games; lastbrnx twice.
+        self.assertEqual(len(games), 5)
+        self.assertTrue(all(g["runner"] == "linux" for g in games))
+        self.assertTrue(all(g["installed"] == 1 for g in games))
+        names = [g["name"] for g in games]
+        self.assertIn("lastbrnx (MAME)", names)
+        self.assertIn("lastbrnx (MAME 2003-Plus)", names)
+        self.assertIn("Sega_Rally_Revo_USA_PSP", names)  # archive member stem
+        self.assertIn("Virtua Fighter 3tb (US)[RDC]", names)
+        self.assertIn("My Labelled Game (1999)", names)
+        vf = next(g for g in games if g["name"].startswith("Virtua Fighter"))
+        self.assertEqual(vf["platform"], "Sega - Dreamcast")
+        labelled = next(g for g in games if g["name"].startswith("My Labelled"))
+        self.assertEqual(labelled["year"], 1999)
+        # category links
+        conn = sqlite3.connect(self.data / "pga.db")
+        links = conn.execute("SELECT COUNT(*) FROM games_categories").fetchone()[0]
+        cat = conn.execute(
+            "SELECT name FROM categories").fetchone()[0]
+        conn.close()
+        self.assertEqual(links, 5)
+        self.assertEqual(cat, "RetroArch History")
+        # YAML files exist and args round-trip through shlex
+        for g in games:
+            yml = self.config / "games" / f"{g['configpath']}.yml"
+            self.assertTrue(yml.exists(), yml)
+        rally = next(g for g in games if g["name"].startswith("Sega_Rally"))
+        text = (self.config / "games" / f"{rally['configpath']}.yml").read_text()
+        args_line = next(l for l in text.splitlines() if "args:" in l)
+        args_val = args_line.split("args:", 1)[1].strip()
+        self.assertTrue(args_val.startswith("'") and args_val.endswith("'"))
+        args_val = args_val[1:-1].replace("''", "'")
+        parts = shlex.split(args_val)
+        self.assertEqual(parts[0], "-L")
+        self.assertTrue(parts[1].endswith("ppsspp_libretro.so"))
+        self.assertEqual(
+            parts[2],
+            "/home/salve/Downloads/Sega_Rally_Revo_USA_PSP.7z#Sega_Rally_Revo_USA_PSP.iso",
+        )
+        # lastplayed seeded in history order (strictly decreasing)
+        played = [g["lastplayed"] for g in games]
+        self.assertEqual(played, sorted(played, reverse=True))
+        # second run: no changes
+        self.assertEqual(self.run_sync(), 0)
+        self.assertEqual(len(self.games()), 5)
+
+    def test_prune_and_no_prune(self):
+        self.run_sync()
+        write_lpl(self.lpl, SAMPLE_ITEMS[:4])  # labelled game ages out
+        self.run_sync("--no-prune")
+        self.assertEqual(len(self.games()), 5)
+        self.run_sync()
+        games = self.games()
+        self.assertEqual(len(games), 4)
+        self.assertNotIn("My Labelled Game (1999)", [g["name"] for g in games])
+        yamls = list((self.config / "games").glob("*.yml"))
+        self.assertEqual(len(yamls), 4)
+
+    def test_unmanaged_game_untouched_and_slug_collision(self):
+        # An unmanaged game already owns the slug the script would pick.
+        self.data.mkdir(parents=True)
+        conn = sqlite3.connect(self.data / "pga.db")
+        conn.executescript(lrh.INIT_SCHEMA)
+        conn.execute(
+            "INSERT INTO games (name, slug, runner, installed, configpath) "
+            "VALUES ('lastbrnx (MAME)', 'lastbrnx-mame', 'wine', 1, 'mine-1')"
+        )
+        conn.commit()
+        conn.close()
+        self.run_sync()
+        games = self.games()
+        wine = [g for g in games if g["runner"] == "wine"]
+        self.assertEqual(len(wine), 1)
+        self.assertEqual(wine[0]["slug"], "lastbrnx-mame")
+        managed = [g for g in games if g["runner"] == "linux"]
+        self.assertEqual(len(managed), 5)
+        slugs = [g["slug"] for g in games]
+        self.assertEqual(len(slugs), len(set(slugs)))
+        collided = next(g for g in managed if g["name"] == "lastbrnx (MAME)")
+        self.assertTrue(collided["slug"].startswith("lastbrnx-mame-ra-"))
+
+    def test_user_edits_preserved_launch_lines_repaired(self):
+        self.run_sync()
+        games = self.games()
+        vf = next(g for g in games if g["name"].startswith("Virtua Fighter"))
+        yml = self.config / "games" / f"{vf['configpath']}.yml"
+        text = yml.read_text()
+        text = text.replace("flycast_libretro.so", "WRONG_libretro.so")
+        text += "system:\n  env:\n    FOO: bar\n"
+        yml.write_text(text)
+        conn = sqlite3.connect(self.data / "pga.db")
+        conn.execute("UPDATE games SET name = 'VF3tb (my name)' WHERE id = ?",
+                     (vf["id"],))
+        conn.commit()
+        conn.close()
+        self.run_sync()
+        fixed = yml.read_text()
+        self.assertIn("flycast_libretro.so", fixed)
+        self.assertNotIn("WRONG_libretro.so", fixed)
+        self.assertIn("FOO: bar", fixed)  # user section preserved
+        renamed = next(g for g in self.games() if g["id"] == vf["id"])
+        self.assertEqual(renamed["name"], "VF3tb (my name)")  # rename sticks
+
+    def test_deleted_in_lutris_is_readded(self):
+        self.run_sync()
+        conn = sqlite3.connect(self.data / "pga.db")
+        conn.execute("DELETE FROM games WHERE name LIKE 'Virtua Fighter%'")
+        conn.commit()
+        conn.close()
+        self.run_sync()
+        names = [g["name"] for g in self.games()]
+        self.assertTrue(any(n.startswith("Virtua Fighter") for n in names))
+
+    def test_dry_run_writes_nothing(self):
+        self.assertEqual(self.run_sync("--dry-run"), 0)
+        self.assertFalse((self.data / "pga.db").exists())
+        self.assertFalse(self.state.exists())
+
+    def test_limit(self):
+        self.run_sync("--limit", "2")
+        self.assertEqual(len(self.games()), 2)
+
+
+@unittest.skipUnless(os.environ.get("RA_HISTORY_FIXTURE"),
+                     "set RA_HISTORY_FIXTURE to a real content_history.lpl")
+class RealFixtureTest(unittest.TestCase):
+    def test_real_history(self):
+        fixture = Path(os.environ["RA_HISTORY_FIXTURE"])
+        raw = json.loads(fixture.read_text(encoding="utf-8"))
+        expected = len({
+            (i["path"], i["core_path"]) for i in raw["items"]
+            if i.get("path") and i.get("core_path") not in ("", "DETECT")
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = [
+                "--lpl", str(fixture),
+                "--lutris-data", str(root / "data"),
+                "--lutris-config", str(root / "config"),
+                "--state", str(root / "state.json"),
+                "--retroarch", "/usr/bin/retroarch",
+                "--init-db",
+            ]
+            self.assertEqual(lrh.main(argv), 0)
+            conn = sqlite3.connect(root / "data" / "pga.db")
+            count = conn.execute("SELECT COUNT(*) FROM games").fetchone()[0]
+            conn.close()
+            self.assertEqual(count, expected)
+            # idempotent
+            self.assertEqual(lrh.main(argv), 0)
+            conn = sqlite3.connect(root / "data" / "pga.db")
+            count2 = conn.execute("SELECT COUNT(*) FROM games").fetchone()[0]
+            conn.close()
+            self.assertEqual(count2, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
