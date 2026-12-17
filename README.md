@@ -28,6 +28,7 @@ Stdlib-only Python 3.9+. No dependencies.
 ./lutris-retroarch-history.py --no-prune       # never remove aged-out games
 ./lutris-retroarch-history.py --skip-missing   # skip unmounted-drive paths
 ./lutris-retroarch-history.py --dedup none     # keep same game per core
+./lutris-retroarch-history.py --min-playtime 300  # require 5+ min played
 ```
 
 Flatpak RetroArch:
@@ -74,6 +75,14 @@ WantedBy=timers.target
   paths like `game.7z#game.iso` use the member name and are passed to
   RetroArch verbatim). Collisions get the core name appended
   (`lastbrnx (MAME)`), then a distinguishing directory if still tied.
+- **Playtime floor.** Games whose RetroArch runtime log
+  (`~/.config/retroarch/logs/*.lrtl`) shows under 1 minute played are not
+  added (`--min-playtime SECONDS`, 0 disables). Games with no runtime log
+  are kept unless `--skip-unknown-playtime` is passed; if the logs
+  directory doesn't exist, the filter disables itself with a warning.
+  Filtering runs before dedup, so a barely-touched recent copy doesn't
+  shadow an older copy with real playtime. Seeded Lutris playtime comes
+  from the same runtime log.
 - **Recency.** At creation, `lastplayed` is seeded from history order so
   Lutris' recent view mirrors RetroArch's; it is never touched afterwards
   (`--no-seed-lastplayed` disables).

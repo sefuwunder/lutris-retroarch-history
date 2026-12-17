@@ -100,6 +100,7 @@ class SyncTest(unittest.TestCase):
             "--lutris-config", str(self.config),
             "--state", str(self.state),
             "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--init-db",
             *extra,
         ]
@@ -244,6 +245,52 @@ class SyncTest(unittest.TestCase):
         names = [g["name"] for g in self.games()]
         self.assertEqual(len(names), 4)
         self.assertIn("lastbrnx", [n.split(" (")[0] for n in names])
+
+    def write_lrtl(self, stem, runtime):
+        logs = Path(self.tmp.name) / "logs"
+        logs.mkdir(exist_ok=True)
+        (logs / f"{stem}.lrtl").write_text(
+            json.dumps({"version": "1.0", "runtime": runtime,
+                        "last_played": "2026-12-07 09:01:09"}),
+            encoding="utf-8")
+
+    def test_playtime_filter(self):
+        self.write_lrtl("lastbrnx", "0:00:45")  # under 1 min -> not added
+        self.write_lrtl("Virtua Fighter 3tb (US)[RDC]", "1:18:05")
+        self.run_sync()
+        names = [g["name"] for g in self.games()]
+        self.assertNotIn("lastbrnx", names)
+        self.assertEqual(len(names), 3)  # unknown playtime kept by default
+        vf = next(g for g in self.games() if g["name"].startswith("Virtua"))
+        self.assertAlmostEqual(vf["playtime"], 4685 / 3600, places=6)
+        # strict mode: unknown playtime also skipped -> prunes the rest
+        self.run_sync("--skip-unknown-playtime")
+        names = [g["name"] for g in self.games()]
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].startswith("Virtua Fighter"))
+        # filter disabled -> everything back
+        self.run_sync("--min-playtime", "0")
+        self.assertEqual(len(self.games()), 4)
+
+    def test_playtime_filter_before_dedup(self):
+        # Most recent copy barely touched, older copy has real playtime:
+        # the older copy becomes the kept entry.
+        items = [
+            {"path": "/a/game-v2.zip", "label": "Game",
+             "core_path": "/cores/x_libretro.so", "core_name": "X (Core)",
+             "crc32": "", "db_name": ""},
+            {"path": "/b/game.zip", "label": "Game",
+             "core_path": "/cores/x_libretro.so", "core_name": "X (Core)",
+             "crc32": "", "db_name": ""},
+        ]
+        write_lpl(self.lpl, items)
+        self.write_lrtl("game-v2", "0:00:30")
+        self.write_lrtl("game", "2:00:00")
+        self.run_sync()
+        games = self.games()
+        self.assertEqual(len(games), 1)
+        yml = (self.config / "games" / f"{games[0]['configpath']}.yml").read_text()
+        self.assertIn("/b/game.zip", yml)
 
     def test_limit(self):
         self.run_sync("--limit", "2")

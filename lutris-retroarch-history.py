@@ -70,6 +70,7 @@ from pathlib import Path
 
 HOME = Path.home()
 DEFAULT_LPL = HOME / ".config/retroarch/playlists/content_history.lpl"
+DEFAULT_RUNTIME_LOGS = HOME / ".config/retroarch/logs"
 DEFAULT_LUTRIS_DATA = HOME / ".local/share/lutris"      # pga.db lives here
 DEFAULT_LUTRIS_CONFIG = HOME / ".config/lutris"         # games/*.yml here
 DEFAULT_STATE = HOME / ".local/share/lutris-retroarch-history/state.json"
@@ -152,9 +153,70 @@ def derive_year(name: str):
     return int(m.group(1)) if m else None
 
 
+def parse_runtime_log(text: str) -> int | None:
+    """Seconds played from a RetroArch .lrtl runtime log, or None.
+
+    Format: {"runtime": "1:18:05", "last_played": "2026-12-07 09:01:09"}.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("runtime_seconds"), (int, float)):
+        return int(data["runtime_seconds"])
+    runtime = str(data.get("runtime") or "").strip()
+    parts = runtime.split(":")
+    if not runtime or not all(p.isdigit() for p in parts):
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def load_runtime_logs(logs_dir: Path) -> dict[str, int] | None:
+    """Map content stem (lowercased) -> seconds played, from *.lrtl files.
+
+    RetroArch names each runtime log after the content file stem, so all
+    copies/cores of the same game share one playtime. Returns None when
+    the directory does not exist (runtime logging off / never played).
+    """
+    if not logs_dir.is_dir():
+        return None
+    playtimes: dict[str, int] = {}
+    for log_file in logs_dir.glob("*.lrtl"):
+        try:
+            seconds = parse_runtime_log(log_file.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if seconds is not None:
+            playtimes[log_file.stem.lower()] = seconds
+    return playtimes
+
+
+def entry_playtime(entry: dict, playtimes: dict[str, int]) -> int | None:
+    """Playtime for a history entry, trying member/archive/basename stems."""
+    path = entry["path"]
+    candidates = []
+    if "#" in path:
+        archive, member = path.split("#", 1)
+        candidates += [Path(member).stem, Path(archive).stem]
+    candidates.append(Path(path).stem)
+    candidates.append(entry["name"])
+    for stem in candidates:
+        seconds = playtimes.get(stem.lower())
+        if seconds is not None:
+            return seconds
+    return None
+
+
 def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
-                 dedup: str = "name"):
-    """Return (ordered dict identity -> entry, warnings, dropped list).
+                 dedup: str = "name", min_playtime: int = 60,
+                 runtime_logs_dir: Path | None = None,
+                 skip_unknown_playtime: bool = False):
+    """Return (entries, warnings, dropped, skipped) -- see below.
 
     History order is most-recent-first; first occurrence wins. Entries
     without a usable core are skipped with a warning. Dedup modes:
@@ -164,6 +226,15 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
       path -- one entry per content path, any core
       none -- one entry per (path, core) pair
     Dropped duplicates are returned as (name, core_name) for reporting.
+
+    Playtime filter: entries whose RetroArch runtime log (.lrtl) shows
+    less than min_playtime seconds are not added (returned in skipped as
+    (name, seconds-or-None)). Filtering runs before dedup, so if the most
+    recent copy of a game was barely touched but an older copy has real
+    playtime, the older copy is the one kept. Entries with no runtime log
+    (unknown playtime) are kept unless skip_unknown_playtime is set; if
+    the logs directory does not exist at all, filtering is disabled with
+    a warning. min_playtime=0 disables the filter.
     """
     raw = json.loads(lpl_path.read_text(encoding="utf-8"))
     items = raw.get("items") or []
@@ -204,6 +275,30 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
             f"{missing} content path(s) not currently on disk "
             "(unmounted drive?) -- added anyway; see --skip-missing"
         )
+    # Playtime filter, before dedup (see docstring).
+    skipped: list[tuple[str, int | None]] = []
+    if min_playtime > 0:
+        playtimes = load_runtime_logs(runtime_logs_dir or DEFAULT_RUNTIME_LOGS)
+        if playtimes is None:
+            warnings.append(
+                f"runtime logs not found at "
+                f"{runtime_logs_dir or DEFAULT_RUNTIME_LOGS} -- "
+                "playtime filter disabled"
+            )
+        else:
+            kept_entries: dict[str, dict] = {}
+            for ident, entry in entries.items():
+                seconds = entry_playtime(entry, playtimes)
+                entry["playtime"] = seconds
+                if seconds is not None and seconds < min_playtime:
+                    skipped.append((entry["name"], seconds))
+                    continue
+                if seconds is None and skip_unknown_playtime:
+                    skipped.append((entry["name"], None))
+                    continue
+                kept_entries[ident] = entry
+            entries = kept_entries
+
     # Dedup: keep the most recent occurrence of each game. Identity stays
     # the kept entry's (path, core) hash, so a game already managed in
     # Lutris keeps its row; dropped duplicates become prunes.
@@ -280,7 +375,7 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
         for e, tag in zip(group, tags):
             if tag:
                 e["name"] = f"{e['name']} — {tag}"
-    return entries, warnings, dropped
+    return entries, warnings, dropped, skipped
 
 
 # --------------------------------------------------------------------------
@@ -533,11 +628,19 @@ def sync(args) -> int:
               "or pass --init-db", file=sys.stderr)
         return 2
 
-    entries, warnings, dropped = load_history(
-        lpl_path, args.limit, args.skip_missing, args.dedup
+    entries, warnings, dropped, skipped = load_history(
+        lpl_path, args.limit, args.skip_missing, args.dedup,
+        min_playtime=args.min_playtime,
+        runtime_logs_dir=Path(args.runtime_logs).expanduser(),
+        skip_unknown_playtime=args.skip_unknown_playtime,
     )
     for w in warnings:
         print(f"warning: {w}", file=sys.stderr)
+    for name, seconds in dict.fromkeys(skipped):
+        if seconds is None:
+            print(f"  skipped: {name} (no runtime log)")
+        else:
+            print(f"  skipped: {name} (playtime {seconds}s < {args.min_playtime}s)")
     for name, core_name in dropped:
         print(f"  deduped: {name} [{core_name}] (kept most recent)")
 
@@ -618,7 +721,9 @@ def sync(args) -> int:
                         "installed_at": now,
                         "year": derive_year(entry["name"]),
                         "configpath": configpath,
-                        "playtime": 0.0,
+                        # Seed from the RetroArch runtime log (hours);
+                        # Lutris tracks it from here.
+                        "playtime": (entry.get("playtime") or 0) / 3600,
                     }
                     game_id = db.insert_game(values)
                     db.link_category(game_id, category_id)
@@ -715,6 +820,17 @@ def main(argv=None) -> int:
                         "most recent: name = one entry per game title "
                         "(default), path = one per content path, "
                         "none = one per (path, core) pair")
+    p.add_argument("--min-playtime", type=int, default=60,
+                   help="do not add games whose RetroArch runtime log "
+                        "shows less than this many seconds played "
+                        "(default 60; 0 disables the filter)")
+    p.add_argument("--runtime-logs", default=str(DEFAULT_RUNTIME_LOGS),
+                   help=f"RetroArch runtime logs dir holding *.lrtl "
+                        f"(default {DEFAULT_RUNTIME_LOGS})")
+    p.add_argument("--skip-unknown-playtime", action="store_true",
+                   help="also skip games with no runtime log (unknown "
+                        "playtime); by default only proven-short playtime "
+                        "is filtered")
     p.add_argument("--no-prune", action="store_true",
                    help="never remove managed games that left the history")
     p.add_argument("--skip-missing", action="store_true",
