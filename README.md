@@ -101,7 +101,13 @@ WantedBy=timers.target
   dedupe to the most recent. Matches are cached in the state file, so
   only new history entries touch the network; unmatched games keep their
   ROM name, and a game you rename in Lutris yourself is never renamed
-  back. `--no-name-match` disables all of it.
+  back. `--no-name-match` disables all of it. When lutris.net has no
+  coverart (or no match), boxart falls back to the libretro thumbnails
+  collection (`thumbnails.libretro.com`, with its GitHub mirror second —
+  the host itself 404s everything as of Dec 2026, so an availability
+  probe skips it until it recovers), matched by verbatim ROM name, label,
+  and title+region variants under the game's system. Probe results are
+  cached; `--no-libretro-art` disables the fallback.
 - **Recency.** At creation, `lastplayed` is seeded from history order so
   Lutris' recent view mirrors RetroArch's; it is never touched afterwards
   (`--no-seed-lastplayed` disables).

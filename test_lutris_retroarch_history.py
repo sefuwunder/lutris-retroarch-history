@@ -105,6 +105,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
+            "--no-libretro-art",
             "--init-db",
             *extra,
         ]
@@ -343,6 +344,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--lutris-api", api,
+            "--no-libretro-art",
             "--init-db", *extra,
         ]
         return lrh.main(argv)
@@ -414,6 +416,63 @@ class SyncTest(unittest.TestCase):
         repaired = next(g for g in self.games() if g["id"] == game["id"])
         self.assertEqual(repaired["directory"], expected)
 
+    def test_libretro_thumbnails_secondary_coverart(self):
+        # Fake thumbnails host: boxart only for the verbatim ROM name.
+        png = b"\x89PNG\r\n\x1a\n" + b"fake"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            do_HEAD = do_GET = None  # replaced below
+
+            def _handle(self):
+                path = urllib.parse.unquote(
+                    urllib.parse.urlparse(self.path).path)
+                if path.endswith(
+                        "/Named_Boxarts/Virtua Fighter 3tb (US)[RDC].png"):
+                    if self.command == "HEAD":
+                        self.send_response(200)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    self.wfile.write(png)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        Handler.do_GET = Handler._handle
+        Handler.do_HEAD = Handler._handle
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        base = (f"http://127.0.0.1:{server.server_port}"
+                "/{system}/Named_Boxarts/{name}.png")
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--no-name-match",
+            "--thumbnails-base", base,
+            "--init-db",
+        ]
+        self.assertEqual(lrh.main(argv), 0)
+        vf = next(g for g in self.games()
+                  if g["name"].startswith("Virtua Fighter"))
+        cover = self.data / "coverart" / f"{vf['slug']}.jpg"
+        self.assertTrue(cover.exists())
+        self.assertEqual(cover.read_bytes(), png)
+        # unmatched games got no art, and probes are cached in state
+        state = json.loads(self.state.read_text())
+        self.assertEqual(len(state["libretro_art"]), 4)
+        self.assertEqual(
+            sum(1 for v in state["libretro_art"].values() if v), 1)
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)
@@ -439,6 +498,7 @@ class RealFixtureTest(unittest.TestCase):
                 "--retroarch", "/usr/bin/retroarch",
                 "--runtime-logs", str(root / "logs"),
                 "--no-name-match",
+                "--no-libretro-art",
                 "--init-db",
             ]
             self.assertEqual(lrh.main(argv), 0)

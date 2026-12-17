@@ -53,6 +53,7 @@ Lutris may need a restart to show library changes made behind its back.
 """
 
 import argparse
+import concurrent.futures
 import difflib
 import hashlib
 import json
@@ -274,6 +275,8 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
             "core_path": core_path,
             "core_name": (item.get("core_name") or "").strip(),
             "name": derive_name(item),
+            "label": (item.get("label") or "").strip(),
+            "db_name": (item.get("db_name") or "").strip(),
             "platform": derive_platform(item),
             "exists": exists,
         }
@@ -787,6 +790,7 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
     cache: dict = state.setdefault("name_matches", {})
     if args.refresh_names:
         cache.clear()
+        state.pop("libretro_art", None)
     query_cache: dict = {}
     matched = unmatched = 0
     for ident, entry in entries.items():
@@ -833,6 +837,154 @@ def download_art(match: dict, slug: str, lutris_data: Path):
         except OSError as exc:
             print(f"warning: coverart download failed for {slug} ({exc})",
                   file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# libretro thumbnails (secondary coverart source)
+#
+# thumbnails.libretro.com hosts the libretro-thumbnails collection:
+#   <base>/<System>/Named_Boxarts/<Game Name>.png
+# with No-Intro/Redump-style names. As of 2026-12 the host 404s even
+# canonical files, so the same collection's GitHub mirror is tried second.
+# Used only when lutris.net supplied no coverart. Probe results are cached
+# in the state file; --refresh-names clears the cache.
+# --------------------------------------------------------------------------
+
+THUMBNAIL_BASES = [
+    "https://thumbnails.libretro.com/{system}/Named_Boxarts/{name}.png",
+    "https://raw.githubusercontent.com/libretro-thumbnails/"
+    "{system_underscored}/master/Named_Boxarts/{name}.png",
+]
+_REGION_SUFFIXES = ["", " (USA)", " (Europe)", " (Japan)", " (World)"]
+
+
+def thumbnail_systems(entry: dict) -> list[str]:
+    systems: list[str] = []
+    for part in entry.get("db_name", "").split("|"):
+        part = part.strip()
+        if part.endswith(".lpl"):
+            part = part[:-4]
+        if part and part not in systems:
+            systems.append(part)
+    if not systems:
+        core = entry.get("core_name", "")
+        prefix = core.split(" (")[0].strip()  # "Sega - Dreamcast/Naomi"
+        if " - " in prefix:
+            manufacturer, rest = prefix.split(" - ", 1)
+            for sub in rest.split("/"):
+                candidate = f"{manufacturer} - {sub.strip()}"
+                if candidate not in systems:
+                    systems.append(candidate)
+    return systems[:3]
+
+
+def thumbnail_names(entry: dict) -> list[str]:
+    names: list[str] = []
+
+    def add(name: str):
+        # libretro replaces filename-illegal characters with underscores
+        name = re.sub(r'[&*/:<>?\\|]', "_", name).strip()
+        if name and name not in names:
+            names.append(name)
+
+    path = entry["path"]
+    member = path.split("#", 1)[1] if "#" in path else path
+    add(Path(member).stem)          # verbatim ROM name (No-Intro style)
+    if entry.get("label"):
+        add(entry["label"])
+    match = entry.get("match")
+    for base in [match["name"] if match else "", clean_title(entry["name"])]:
+        if base:
+            for suffix in _REGION_SUFFIXES:
+                add(base + suffix)
+    return names[:8]
+
+
+# A file known to exist in the collection, used to check whether a base
+# is serving at all (thumbnails.libretro.com 404s everything as of
+# 2026-12; when it recovers it is used again automatically).
+_THUMBNAIL_PROBE = ("Sega - Saturn", "Fighters Megamix (USA)")
+
+
+def dead_bases(args) -> set:
+    """Bases that failed the availability probe this run (cached)."""
+    dead = getattr(args, "_dead_thumbnail_bases", None)
+    if dead is not None:
+        return dead
+    dead = set()
+    if args.thumbnails_base:
+        args._dead_thumbnail_bases = dead
+        return dead  # explicit override: trusted as-is
+    bases = THUMBNAIL_BASES
+    system, name = _THUMBNAIL_PROBE
+    for base in bases:
+        url = base.format(
+            system=urllib.parse.quote(system),
+            system_underscored=urllib.parse.quote(system.replace(" ", "_")),
+            name=urllib.parse.quote(name),
+        )
+        try:
+            probe = urllib.request.Request(
+                url, method="HEAD",
+                headers={"User-Agent": "lutris-retroarch-history/1.0"})
+            with urllib.request.urlopen(probe, timeout=15):
+                pass
+        except OSError:
+            dead.add(base)
+            print(f"warning: thumbnail source unavailable, skipping: "
+                  f"{url.split('/')[2]}", file=sys.stderr)
+    args._dead_thumbnail_bases = dead
+    return dead
+
+
+def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
+                         state: dict, args) -> bool:
+    """Download boxart from libretro thumbnails if coverart is missing."""
+    dest = lutris_data / "coverart" / f"{slug}.jpg"
+    if dest.exists():
+        return False
+    cache: dict = state.setdefault("libretro_art", {})
+    ident = entry["identity"]
+    if ident in cache:
+        url = cache[ident]
+        candidates = [(None, url)] if url else []
+    else:
+        bases = [args.thumbnails_base] if args.thumbnails_base \
+            else THUMBNAIL_BASES
+        candidates = []
+        for system in thumbnail_systems(entry):
+            for name in thumbnail_names(entry):
+                for base in bases:
+                    candidates.append((base, base.format(
+                        system=urllib.parse.quote(system),
+                        system_underscored=urllib.parse.quote(
+                            system.replace(" ", "_")),
+                        name=urllib.parse.quote(name),
+                    )))
+    for base, url in candidates:
+        if base is not None and base in dead_bases(args):
+            continue
+        try:
+            probe = urllib.request.Request(
+                url, method="HEAD",
+                headers={"User-Agent": "lutris-retroarch-history/1.0"})
+            with urllib.request.urlopen(probe, timeout=15):
+                pass
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "lutris-retroarch-history/1.0"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = response.read()
+        except OSError:
+            continue
+        if not data.startswith(b"\x89PNG"):
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        cache[ident] = url
+        print(f"  coverart: {dest.name} <- {url}")
+        return True
+    cache[ident] = None
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -1088,12 +1240,23 @@ def sync(args) -> int:
     finally:
         db.close()
 
-    if not args.no_name_match and not args.no_coverart:
+    if not args.no_coverart:
+        jobs = []
         for ident, entry in entries.items():
-            match = entry.get("match")
             record = managed.get(ident)
-            if match and record:
-                download_art(match, record["slug"], lutris_data)
+            if record:
+                jobs.append((entry, record["slug"]))
+        def fetch_art(job):
+            entry, slug = job
+            match = entry.get("match")
+            if match and not args.no_name_match:
+                download_art(match, slug, lutris_data)
+            if not args.no_libretro_art:
+                fetch_libretro_cover(entry, slug, lutris_data, state, args)
+        if not args.no_libretro_art:
+            dead_bases(args)  # probe once, before threads race on it
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(fetch_art, jobs))
 
     save_state(state_path, state)
     print(f"backup: {backup_path}")
@@ -1163,6 +1326,13 @@ def main(argv=None) -> int:
                    help="runner working directory for managed games "
                         "(default: RetroArch's directory, derived from "
                         "the playlist path, e.g. ~/.config/retroarch)")
+    p.add_argument("--no-libretro-art", action="store_true",
+                   help="do not use libretro thumbnails "
+                        "(thumbnails.libretro.com) as a secondary "
+                        "coverart source")
+    p.add_argument("--thumbnails-base", default=None,
+                   help="override libretro thumbnails URL template with "
+                        "{system}/{name} placeholders")
     p.add_argument("--no-coverart", action="store_true",
                    help="do not download coverart/banner/icon for matched "
                         "games (Lutris can still fetch it by slug)")
