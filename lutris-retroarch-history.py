@@ -754,6 +754,29 @@ def best_match(results: list, title: str, threshold: float) -> dict | None:
     }
 
 
+def ancestor_titles(entry: dict) -> list[str]:
+    """Real titles carried by containing directories, nearest first.
+
+    Cryptic stems (vf5, arashi, swta_dc_v1.0.1) are executable names;
+    their folders often carry the game: "Virtua Fighter 5 Final
+    Showdown (...)[Sega Lindbergh Silver][TP]", "[CDI] Star Wars
+    Trilogy Arcade v1.0.1". Deduped copies count too (alt_paths).
+    """
+    titles = []
+    for path in [entry["path"], *entry.get("alt_paths", [])]:
+        parent = Path(path.split("#", 1)[0]).parent
+        for _ in range(6):
+            cleaned = clean_title(parent.name)
+            if " " in cleaned:
+                if cleaned not in titles:
+                    titles.append(cleaned)
+                break
+            if parent.parent == parent:
+                break
+            parent = parent.parent
+    return titles
+
+
 def match_entry(entry: dict, api_base: str, threshold: float,
                 cache: dict) -> dict | None | str:
     """Match one entry; returns match dict, None (no match), or "error"."""
@@ -766,23 +789,12 @@ def match_entry(entry: dict, api_base: str, threshold: float,
         # often carries the real title. Walk up from this copy and any
         # deduped copies, skipping generic dirs; ancestor titles are
         # tried before the stem itself.
-        ancestor_titles = []
-        for path in [entry["path"], *entry.get("alt_paths", [])]:
-            parent = Path(path.split("#", 1)[0]).parent
-            for _ in range(6):
-                cleaned = clean_title(parent.name)
-                if " " in cleaned:
-                    if cleaned not in ancestor_titles:
-                        ancestor_titles.append(cleaned)
-                    break
-                if parent.parent == parent:
-                    break
-                parent = parent.parent
         # If a directory carries a real title, the stem is just an
         # executable name -- matching it anyway finds coincidental
         # exact-name games (arashi.exe is VF3tb Online, not "Arashi").
-        if ancestor_titles:
-            titles = ancestor_titles
+        found = ancestor_titles(entry)
+        if found:
+            titles = found
     for title in titles:
         if not title:
             continue
@@ -803,7 +815,9 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
         cache.clear()
         state.pop("libretro_art", None)
         state.pop("libretro_art_v2", None)
+        state.pop("libretro_art_v3", None)
         state.pop("launchbox_art", None)
+        state.pop("launchbox_art_v2", None)
         state.pop("arcade_titles", None)
     query_cache: dict = {}
     matched = unmatched = 0
@@ -891,6 +905,36 @@ def resolve_arcade_titles(entries: dict, state: dict, args):
         if title:
             entry["arcade_title"] = title
             print(f"  arcade title: {entry['name']} -> {title}")
+
+
+def resolve_dir_titles(entries: dict):
+    """Fallback title from the containing directory.
+
+    Lindbergh/linuxloader executables (vf5.elf, arashi.exe) and
+    homebrew ports (swta_dc_v1.0.1.cdi) have no MAME set name for the
+    Arcade Database, but their folders carry the full title. Promote
+    it so display, boxart search, and same-title dedup use it instead
+    of the cryptic stem when lutris.net matching also misses.
+    """
+    for entry in entries.values():
+        if entry.get("arcade_title"):
+            continue
+        if " " in entry["name"]:
+            continue  # stem already reads as a title
+        core = entry.get("core_name", "")
+        if not (_ARCADE_CORE.search(core)
+                or re.search(r"linuxloader|flycast", core, re.I)
+                or entry.get("platform") == "Arcade"
+                or any(tag in entry.get("db_name", "")
+                       for tag in ("Naomi", "Model 3", "Atomiswave",
+                                   "MAME", "Lindbergh"))):
+            continue  # plain console ROM: folder is not its title
+        found = [t for t in ancestor_titles(entry)
+                 if sum(w.isalpha() and len(w) >= 2
+                        for w in t.split()) >= 2]
+        if found:
+            entry["dir_title"] = found[0]
+            print(f"  directory title: {entry['name']} -> {found[0]}")
 
 
 def download_art(match: dict, slug: str, lutris_data: Path):
@@ -982,6 +1026,7 @@ def thumbnail_names(entry: dict) -> list[str]:
     match = entry.get("match")
     for base in [match["name"] if match else "",
                  entry.get("arcade_title", ""),
+                 entry.get("dir_title", ""),
                  clean_title(entry["name"])]:
         if base:
             for suffix in _REGION_SUFFIXES:
@@ -1033,7 +1078,7 @@ def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
     dest = lutris_data / "coverart" / f"{slug}.jpg"
     if dest.exists():
         return False
-    cache: dict = state.setdefault("libretro_art_v2", {})
+    cache: dict = state.setdefault("libretro_art_v3", {})
     ident = entry["identity"] + ":" + (kinds or THUMBNAIL_KINDS)[0]
     if ident in cache:
         url = cache[ident]
@@ -1160,7 +1205,7 @@ def fetch_launchbox_cover(entry: dict, slug: str, lutris_data: Path,
     dest = lutris_data / "coverart" / f"{slug}.jpg"
     if dest.exists():
         return False
-    cache: dict = state.setdefault("launchbox_art", {})
+    cache: dict = state.setdefault("launchbox_art_v2", {})
     ident = entry["identity"]
     if ident in cache:
         url = cache[ident]
@@ -1172,6 +1217,7 @@ def fetch_launchbox_cover(entry: dict, slug: str, lutris_data: Path,
         match = entry.get("match")
         for title in [match["name"] if match else "",
                       entry.get("arcade_title", ""),
+                      entry.get("dir_title", ""),
                       clean_title(entry["name"]),
                       entry.get("label", "")]:
             if title and title not in titles:
@@ -1278,15 +1324,19 @@ def sync(args) -> int:
 
     if not args.no_arcade_titles:
         resolve_arcade_titles(entries, state, args)
-        seen_titles: set[str] = set()
-        for ident in list(entries):
-            title = entries[ident].get("arcade_title")
-            if title and normalize_title(title) in seen_titles:
-                print(f"  deduped: {entries[ident]['name']} "
-                      f"(same game as {title})")
-                del entries[ident]
-            elif title:
-                seen_titles.add(normalize_title(title))
+    resolve_dir_titles(entries)
+    # Same resolved title = same game (swtrilgy via Arcade Database,
+    # swta_dc_v1.0.1 via its folder): keep the most recent.
+    seen_titles: set[str] = set()
+    for ident in list(entries):
+        title = (entries[ident].get("arcade_title")
+                 or entries[ident].get("dir_title"))
+        if title and normalize_title(title) in seen_titles:
+            print(f"  deduped: {entries[ident]['name']} "
+                  f"(same game as {title})")
+            del entries[ident]
+        elif title:
+            seen_titles.add(normalize_title(title))
 
     if not args.no_name_match:
         matched, unmatched = resolve_matches(entries, state, args)
@@ -1308,7 +1358,8 @@ def sync(args) -> int:
         match = entry.get("match")
         if match:
             return match["name"]
-        return entry.get("arcade_title") or entry["name"]
+        return (entry.get("arcade_title") or entry.get("dir_title")
+                or entry["name"])
 
     if args.dry_run:
         # Read-only pass: report what a real run would do.

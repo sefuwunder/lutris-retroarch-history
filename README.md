@@ -103,7 +103,11 @@ WantedBy=timers.target
   state file. The full title feeds lutris.net matching, LaunchBox
   search, and thumbnail names, dedupes same-title entries, and becomes
   the display name if nothing else matches. `--no-arcade-titles`
-  disables it.
+  disables it. Executables with no MAME set name (Lindbergh
+  `vf5.elf`/`arashi.exe`, homebrew ports like `swta_dc_v1.0.1.cdi`)
+  fall back to their containing directory's title
+  (`Virtua Fighter 5 Final Showdown (...)[TP]/vf5.elf`), which feeds
+  the same display/boxart/dedup paths.
 - **Real names + coverart.** Each game is matched against the
   [lutris.net games database](https://lutris.net/games): the ROM name is
   cleaned (`Virtua Fighter 3tb (US)[RDC]` -> `Virtua Fighter 3tb`, with

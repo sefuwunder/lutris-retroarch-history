@@ -476,9 +476,9 @@ class SyncTest(unittest.TestCase):
         state = json.loads(self.state.read_text())
         # per kind-group cache: boxarts probed for all, titles/snaps
         # only where boxart missed
-        self.assertEqual(len(state["libretro_art_v2"]), 7)
+        self.assertEqual(len(state["libretro_art_v3"]), 7)
         self.assertEqual(
-            sum(1 for v in state["libretro_art_v2"].values() if v), 2)
+            sum(1 for v in state["libretro_art_v3"].values() if v), 2)
         lastbrnx = next(g for g in self.games() if g["name"] == "lastbrnx")
         snap = self.data / "coverart" / f"{lastbrnx['slug']}.jpg"
         self.assertTrue(snap.exists())  # Named_Snaps fallback
@@ -624,6 +624,52 @@ class SyncTest(unittest.TestCase):
         game = self.games()[0]
         self.assertEqual(game["name"], "Last Bronx")
         self.assertEqual(game["slug"], "last-bronx")
+
+    def test_directory_title_fallback(self):
+        # Lindbergh executables / homebrew ports: no MAME set name, but
+        # the folder carries the title. Display uses it even when
+        # lutris.net matching is off, and same-title copies dedupe.
+        items = [
+            {"path": "/roms/segacade/Virtua Fighter 5 Final Showdown "
+                     "(1.000 Ver B Offline)(2015-03-25)(JPN)"
+                     "[Sega Lindbergh Silver][TP]/vf5.elf",
+             "label": "", "core_path": "/cores/linuxloader_libretro.so",
+             "core_name": "Sega - Lindbergh (linuxloader)",
+             "crc32": "", "db_name": "Sega - Lindbergh"},
+            {"path": "/roms/dreamcast/[CDI] Star Wars Trilogy Arcade "
+                     "v1.0.1/swta_dc_v1.0.1.cdi",
+             "label": "", "core_path": "/cores/flycast_libretro.so",
+             "core_name": "Sega - Dreamcast/Naomi (Flycast)",
+             "crc32": "", "db_name": "Sega - Dreamcast"},
+            {"path": "/roms/segacade/JQ11/App/runtime/media/arashi.exe",
+             "label": "", "core_path": "/cores/linuxloader_libretro.so",
+             "core_name": "Sega - Lindbergh (linuxloader)",
+             "crc32": "", "db_name": ""},
+            {"path": "/roms/segacade/Virtua Fighter 3tb Online (APM3)"
+                     "(1.01.00)(2023-12-14)(JPN)[Sega ALLS][TP]"
+                     "/JQ11/App/runtime/media/arashi.exe",
+             "label": "", "core_path": "/cores/linuxloader_libretro.so",
+             "core_name": "Sega - Lindbergh (linuxloader)",
+             "crc32": "", "db_name": "Sega - Lindbergh"},
+        ]
+        write_lpl(self.lpl, items)
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--no-name-match", "--no-libretro-art", "--no-launchbox-art",
+            "--no-arcade-titles", "--keep-missing", "--init-db",
+        ]
+        self.assertEqual(lrh.main(argv), 0)
+        names = sorted(g["name"] for g in self.games())
+        self.assertEqual(names, [
+            "Star Wars Trilogy Arcade",
+            "Virtua Fighter 3tb Online",
+            "Virtua Fighter 5 Final Showdown",
+        ])
 
     def test_limit(self):
         self.run_sync("--limit", "2")
