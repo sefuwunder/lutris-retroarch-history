@@ -85,6 +85,10 @@ WantedBy=timers.target
   Filtering runs before dedup, so a barely-touched recent copy doesn't
   shadow an older copy with real playtime. Seeded Lutris playtime comes
   from the same runtime log.
+- **Working directory.** Managed games run with RetroArch's own
+  directory as working dir (derived from the playlist path, e.g.
+  `~/.config/retroarch`; `--working-dir` overrides), not each ROM's
+  directory.
 - **Real names + coverart.** Each game is matched against the
   [lutris.net games database](https://lutris.net/games): the ROM name is
   cleaned (`Virtua Fighter 3tb (US)[RDC]` -> `Virtua Fighter 3tb`, with

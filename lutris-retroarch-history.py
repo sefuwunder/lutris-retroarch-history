@@ -415,8 +415,8 @@ def launch_args(entry: dict, args_prefix: str) -> str:
     return " ".join(parts)
 
 
-def render_config(entry: dict, retroarch: str, args_prefix: str) -> str:
-    working_dir = str(Path(entry["path"].split("#", 1)[0]).parent)
+def render_config(entry: dict, retroarch: str, args_prefix: str,
+                  working_dir: str) -> str:
     return (
         "# Managed by lutris-retroarch-history: the exe/args/working_dir\n"
         "# lines under game: are synced from RetroArch history; any other\n"
@@ -428,11 +428,11 @@ def render_config(entry: dict, retroarch: str, args_prefix: str) -> str:
     )
 
 
-def merge_config(existing: str, entry: dict, retroarch: str, args_prefix: str) -> str:
+def merge_config(existing: str, entry: dict, retroarch: str,
+                 args_prefix: str, working_dir: str) -> str:
     """Update only exe/args/working_dir under game:, preserving the rest."""
     if not existing.strip():
-        return render_config(entry, retroarch, args_prefix)
-    working_dir = str(Path(entry["path"].split("#", 1)[0]).parent)
+        return render_config(entry, retroarch, args_prefix, working_dir)
     wanted = {
         "exe": retroarch,
         "args": launch_args(entry, args_prefix),
@@ -887,6 +887,14 @@ def sync(args) -> int:
         print(f"  deduped: {name} [{core_name}] (kept most recent)")
 
     retroarch = args.retroarch or shutil.which("retroarch") or "retroarch"
+    # Runner working directory: RetroArch's own directory (derived from
+    # the playlist location), not each ROM's directory.
+    if args.working_dir:
+        working_dir = str(Path(args.working_dir).expanduser())
+    elif lpl_path.parent.name == "playlists":
+        working_dir = str(lpl_path.parent.parent)
+    else:
+        working_dir = str(lpl_path.parent)
     state = load_state(state_path)
     managed: dict = state["games"]
 
@@ -967,7 +975,8 @@ def sync(args) -> int:
                         n += 1
                         configpath = f"{slug}-{now}-{n}"
                     (games_dir / f"{configpath}.yml").write_text(
-                        render_config(entry, retroarch, args.args_prefix),
+                        render_config(entry, retroarch, args.args_prefix,
+                                      working_dir),
                         encoding="utf-8",
                     )
                     values = {
@@ -977,9 +986,7 @@ def sync(args) -> int:
                         "platform": entry["platform"],
                         "runner": "linux",
                         "executable": retroarch,
-                        "directory": str(
-                            Path(entry["path"].split("#", 1)[0]).parent
-                        ),
+                        "directory": working_dir,
                         "updated": now_str,
                         # Seed recency so Lutris' recent view mirrors
                         # history order; never touched again after this.
@@ -1036,7 +1043,8 @@ def sync(args) -> int:
                         if config_file.exists() else ""
                     )
                     merged = merge_config(
-                        existing, entry, retroarch, args.args_prefix
+                        existing, entry, retroarch, args.args_prefix,
+                        working_dir,
                     )
                     changed = merged != existing or ident in slug_renamed
                     if changed:
@@ -1048,6 +1056,8 @@ def sync(args) -> int:
                         fixes["executable"] = retroarch
                     if not row.get("installed"):
                         fixes["installed"] = 1
+                    if row.get("directory") != working_dir:
+                        fixes["directory"] = working_dir
                     if match and row.get("name") == record.get("name") \
                             and row.get("name") != match["name"]:
                         fixes["name"] = match["name"]
@@ -1149,6 +1159,10 @@ def main(argv=None) -> int:
                         "lutris.net match (default 0.85)")
     p.add_argument("--lutris-api", default=DEFAULT_LUTRIS_API,
                    help=f"lutris.net API base (default {DEFAULT_LUTRIS_API})")
+    p.add_argument("--working-dir", default=None,
+                   help="runner working directory for managed games "
+                        "(default: RetroArch's directory, derived from "
+                        "the playlist path, e.g. ~/.config/retroarch)")
     p.add_argument("--no-coverart", action="store_true",
                    help="do not download coverart/banner/icon for matched "
                         "games (Lutris can still fetch it by slug)")

@@ -388,6 +388,32 @@ class SyncTest(unittest.TestCase):
         games = {g["slug"]: g for g in self.games()}
         self.assertEqual(games["virtua-fighter-3"]["name"], "My VF3")
 
+    def test_working_dir_is_retroarch_dir(self):
+        # lpl lives in <tmp>/playlists/, so RetroArch dir is <tmp>.
+        self.lpl = Path(self.tmp.name) / "playlists" / "content_history.lpl"
+        self.lpl.parent.mkdir()
+        write_lpl(self.lpl, SAMPLE_ITEMS)
+        self.run_sync()
+        expected = str(Path(self.tmp.name))
+        for game in self.games():
+            self.assertEqual(game["directory"], expected)
+            yml = (self.config / "games"
+                   / f"{game['configpath']}.yml").read_text()
+            self.assertIn(f"working_dir: '{expected}'", yml)
+        # a stale ROM-directory working_dir is repaired on the next sync
+        game = self.games()[0]
+        yml_path = self.config / "games" / f"{game['configpath']}.yml"
+        yml_path.write_text(yml_path.read_text().replace(
+            f"working_dir: '{expected}'", "working_dir: '/roms/arcade'"))
+        conn = sqlite3.connect(str(self.data / "pga.db"))
+        conn.execute("UPDATE games SET directory='/roms/arcade' WHERE id=?",
+                     (game["id"],))
+        conn.commit(); conn.close()
+        self.run_sync()
+        self.assertIn(f"working_dir: '{expected}'", yml_path.read_text())
+        repaired = next(g for g in self.games() if g["id"] == game["id"])
+        self.assertEqual(repaired["directory"], expected)
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)
