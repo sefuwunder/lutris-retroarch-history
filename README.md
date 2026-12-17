@@ -115,7 +115,14 @@ WantedBy=timers.target
   the host itself 404s everything as of Dec 2026, so an availability
   probe skips it until it recovers), matched by verbatim ROM name, label,
   and title+region variants under the game's system. Probe results are
-  cached; `--no-libretro-art` disables the fallback.
+  cached; `--no-libretro-art` disables the fallback. Third source:
+  the [LaunchBox Games Database](https://gamesdb.launchbox-app.com/)
+  (no public API — server-rendered search/detail pages are parsed),
+  searched by matched/cleaned title with platform agreement breaking
+  ties, taking the "Box - Front" image (North America preferred, then
+  Europe, Japan; "Box - 3D" fallback). Order overall: lutris.net ->
+  libretro boxarts -> LaunchBox box front -> libretro titles/snaps.
+  `--no-launchbox-art` disables it.
 - **Recency.** At creation, `lastplayed` is seeded from history order so
   Lutris' recent view mirrors RetroArch's; it is never touched afterwards
   (`--no-seed-lastplayed` disables).

@@ -105,7 +105,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
-            "--no-libretro-art",
+            "--no-libretro-art", "--no-launchbox-art",
             "--keep-missing",
             "--init-db",
             *extra,
@@ -345,7 +345,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--lutris-api", api,
-            "--no-libretro-art",
+            "--no-libretro-art", "--no-launchbox-art",
             "--keep-missing",
             "--init-db", *extra,
         ]
@@ -462,6 +462,7 @@ class SyncTest(unittest.TestCase):
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
             "--keep-missing",
+            "--no-launchbox-art",
             "--thumbnails-base", base,
             "--init-db",
         ]
@@ -473,7 +474,9 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(cover.read_bytes(), png)
         # unmatched games got no art, and probes are cached in state
         state = json.loads(self.state.read_text())
-        self.assertEqual(len(state["libretro_art_v2"]), 4)
+        # per kind-group cache: boxarts probed for all, titles/snaps
+        # only where boxart missed
+        self.assertEqual(len(state["libretro_art_v2"]), 7)
         self.assertEqual(
             sum(1 for v in state["libretro_art_v2"].values() if v), 2)
         lastbrnx = next(g for g in self.games() if g["name"] == "lastbrnx")
@@ -506,7 +509,7 @@ class SyncTest(unittest.TestCase):
             "--state", str(self.state),
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
-            "--no-name-match", "--no-libretro-art", "--init-db",
+            "--no-name-match", "--no-libretro-art", "--no-launchbox-art", "--init-db",
         ]
         self.assertEqual(lrh.main(argv), 0)
         self.assertEqual([g["name"] for g in self.games()], ["good"])
@@ -517,6 +520,67 @@ class SyncTest(unittest.TestCase):
         # --keep-missing restores add-anyway
         self.assertEqual(lrh.main(argv + ["--keep-missing"]), 0)
         self.assertEqual(len(self.games()), 4)
+
+    def test_launchbox_boxart(self):
+        jpeg = b"\xff\xd8\xff" + b"fake-jpeg"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/games/results/":
+                    body = (
+                        '<a href="/games/details/19062-last-bronx">'
+                        "<h3>Last Bronx</h3><p>Arcade</p></a>"
+                        '<a href="/games/details/999-other-game">'
+                        "<h3>Other Game</h3><p>Arcade</p></a>"
+                    ).encode()
+                    self.send_response(200); self.end_headers()
+                    self.wfile.write(body)
+                elif path == "/games/details/19062-last-bronx":
+                    port = self.server.server_port
+                    body = (
+                        f'<img src="http://127.0.0.1:{port}/back.jpg" '
+                        'alt="Last Bronx - Box - Back (Europe) - 1x1">'
+                        f'<img src="http://127.0.0.1:{port}/front.jpg" '
+                        'alt="Last Bronx - Box - Front (North America) - 1x1">'
+                    ).encode()
+                    self.send_response(200); self.end_headers()
+                    self.wfile.write(body)
+                elif path == "/front.jpg":
+                    self.send_response(200); self.end_headers()
+                    self.wfile.write(jpeg)
+                else:
+                    self.send_response(404); self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        old_site = lrh.LAUNCHBOX_SITE
+        lrh.LAUNCHBOX_SITE = f"http://127.0.0.1:{server.server_port}"
+        self.addCleanup(setattr, lrh, "LAUNCHBOX_SITE", old_site)
+        # label carries the real title; ROM stem is the MAME shortname
+        items = [{"path": "/roms/lastbrnx.zip", "label": "Last Bronx",
+                  "core_path": "/cores/mame_libretro.so",
+                  "core_name": "Arcade (MAME)", "crc32": "", "db_name": ""}]
+        write_lpl(self.lpl, items)
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--no-name-match", "--no-libretro-art", "--keep-missing",
+            "--init-db",
+        ]
+        self.assertEqual(lrh.main(argv), 0)
+        game = self.games()[0]
+        cover = self.data / "coverart" / f"{game['slug']}.jpg"
+        self.assertTrue(cover.exists())
+        self.assertEqual(cover.read_bytes(), jpeg)
 
     def test_limit(self):
         self.run_sync("--limit", "2")
@@ -543,7 +607,7 @@ class RealFixtureTest(unittest.TestCase):
                 "--retroarch", "/usr/bin/retroarch",
                 "--runtime-logs", str(root / "logs"),
                 "--no-name-match",
-                "--no-libretro-art",
+                "--no-libretro-art", "--no-launchbox-art",
             "--keep-missing",
                 "--init-db",
             ]

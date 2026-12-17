@@ -801,6 +801,7 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
         cache.clear()
         state.pop("libretro_art", None)
         state.pop("libretro_art_v2", None)
+        state.pop("launchbox_art", None)
     query_cache: dict = {}
     matched = unmatched = 0
     for ident, entry in entries.items():
@@ -953,13 +954,14 @@ def dead_bases(args) -> set:
 
 
 def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
-                         state: dict, args) -> bool:
+                         state: dict, args,
+                         kinds: list[str] | None = None) -> bool:
     """Download boxart from libretro thumbnails if coverart is missing."""
     dest = lutris_data / "coverart" / f"{slug}.jpg"
     if dest.exists():
         return False
     cache: dict = state.setdefault("libretro_art_v2", {})
-    ident = entry["identity"]
+    ident = entry["identity"] + ":" + (kinds or THUMBNAIL_KINDS)[0]
     if ident in cache:
         url = cache[ident]
         candidates = [(None, url)] if url else []
@@ -967,7 +969,7 @@ def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
         bases = [args.thumbnails_base] if args.thumbnails_base \
             else THUMBNAIL_BASES
         candidates = []
-        for kind in THUMBNAIL_KINDS:
+        for kind in kinds or THUMBNAIL_KINDS:
             for system in thumbnail_systems(entry):
                 for name in thumbnail_names(entry):
                     for base in bases:
@@ -1002,6 +1004,137 @@ def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
         return True
     cache[ident] = None
     return False
+
+
+# --------------------------------------------------------------------------
+# LaunchBox Games Database (third coverart source)
+#
+# gamesdb.launchbox-app.com has no public API; search and detail pages are
+# server-rendered HTML. Search by title, score results like lutris.net
+# matching (platform agreement breaks ties), then take the detail page's
+# "Box - Front" image from images.launchbox-app.com. Results cached in
+# the state file; --refresh-names clears.
+# --------------------------------------------------------------------------
+
+LAUNCHBOX_SITE = "https://gamesdb.launchbox-app.com"
+
+
+def launchbox_platforms(entry: dict) -> list[str]:
+    platforms = []
+    for system in thumbnail_systems(entry):
+        name = system.replace(" - ", " ")
+        name = name.replace("PlayStation", "Playstation")
+        if name == "MAME":
+            name = "Arcade"
+        if name not in platforms:
+            platforms.append(name)
+    return platforms
+
+
+def launchbox_fetch(url: str) -> str | None:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "lutris-retroarch-history/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def launchbox_search(title: str) -> list[dict]:
+    query = urllib.parse.urlencode({"title": title})
+    html = launchbox_fetch(f"{LAUNCHBOX_SITE}/games/results/?{query}")
+    if not html:
+        return []
+    results = []
+    pattern = re.compile(
+        r'/games/details/(\d+)-([a-z0-9-]+)"[^>]*>.*?<h3[^>]*>([^<]+)</h3>'
+        r'(.{0,300})', re.S)
+    for m in pattern.finditer(html):
+        platform = re.sub(r"<[^>]+>", " ", m.group(4)).strip()
+        results.append({
+            "id": m.group(1), "slug": m.group(2),
+            "title": m.group(3).strip(),
+            "platform": re.sub(r"\s+", " ", platform),
+        })
+    return results
+
+
+def launchbox_box_front(detail_html: str) -> str | None:
+    images = []
+    for m in re.finditer(
+            r'<img[^>]+src="(https?://[^"]+\.(?:jpg|png))"'
+            r'[^>]*alt="([^"]*)"', detail_html):
+        images.append((m.group(2), m.group(1).replace(
+            "images.launchbox-app.com//", "images.launchbox-app.com/")))
+    for m in re.finditer(
+            r'<img[^>]+alt="([^"]*)"[^>]*src="'
+            r'(https?://[^"]+\.(?:jpg|png))"', detail_html):
+        images.append((m.group(1), m.group(2).replace(
+            "images.launchbox-app.com//", "images.launchbox-app.com/")))
+    def pick(pattern):
+        for region in ("North America", "United States", "Europe",
+                       "Japan", ""):
+            for alt, url in images:
+                if re.search(pattern, alt, re.I) and region in alt:
+                    return url
+        return None
+    return pick(r"Box - Front") or pick(r"Box - 3D")
+
+
+def fetch_launchbox_cover(entry: dict, slug: str, lutris_data: Path,
+                          state: dict, args) -> bool:
+    dest = lutris_data / "coverart" / f"{slug}.jpg"
+    if dest.exists():
+        return False
+    cache: dict = state.setdefault("launchbox_art", {})
+    ident = entry["identity"]
+    if ident in cache:
+        url = cache[ident]
+        if not url:
+            return False
+    else:
+        url = None
+        titles = []
+        match = entry.get("match")
+        for title in [match["name"] if match else "",
+                      clean_title(entry["name"]),
+                      entry.get("label", "")]:
+            if title and title not in titles:
+                titles.append(title)
+        platforms = launchbox_platforms(entry)
+        for title in titles:
+            best, best_score = None, 0.0
+            for result in launchbox_search(title):
+                score = title_score(title, result["title"])
+                if result["platform"] in platforms:
+                    score += 0.1
+                if score > best_score:
+                    best, best_score = result, score
+            if best and best_score >= args.match_threshold:
+                detail = launchbox_fetch(
+                    f"{LAUNCHBOX_SITE}/games/details/"
+                    f"{best['id']}-{best['slug']}")
+                if detail:
+                    url = launchbox_box_front(detail)
+                if url:
+                    break
+        cache[ident] = url
+        if not url:
+            return False
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "lutris-retroarch-history/1.0"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = response.read()
+    except OSError:
+        return False
+    if not (data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG")):
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    print(f"  coverart: {dest.name} <- {url} (LaunchBox)")
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -1271,7 +1404,13 @@ def sync(args) -> int:
             if match and not args.no_name_match:
                 download_art(match, slug, lutris_data)
             if not args.no_libretro_art:
-                fetch_libretro_cover(entry, slug, lutris_data, state, args)
+                fetch_libretro_cover(entry, slug, lutris_data, state, args,
+                                     kinds=["Named_Boxarts"])
+            if not args.no_launchbox_art:
+                fetch_launchbox_cover(entry, slug, lutris_data, state, args)
+            if not args.no_libretro_art:
+                fetch_libretro_cover(entry, slug, lutris_data, state, args,
+                                     kinds=["Named_Titles", "Named_Snaps"])
         if not args.no_libretro_art:
             dead_bases(args)  # probe once, before threads race on it
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -1349,6 +1488,9 @@ def main(argv=None) -> int:
                    help="do not use libretro thumbnails "
                         "(thumbnails.libretro.com) as a secondary "
                         "coverart source")
+    p.add_argument("--no-launchbox-art", action="store_true",
+                   help="do not use the LaunchBox Games Database "
+                        "(gamesdb.launchbox-app.com) as a boxart source")
     p.add_argument("--thumbnails-base", default=None,
                    help="override libretro thumbnails URL template with "
                         "{system}/{kind}/{name} placeholders")
