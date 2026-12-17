@@ -671,6 +671,19 @@ class SyncTest(unittest.TestCase):
             "Virtua Fighter 5 Final Showdown",
         ])
 
+    def test_dead_bases_probe_formats_templates(self):
+        # Regression: probe must supply every template placeholder.
+        import types
+        args = types.SimpleNamespace(thumbnails_base=None)
+        original = lrh.urllib.request.urlopen
+        lrh.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
+            OSError("down"))
+        try:
+            dead = lrh.dead_bases(args)
+        finally:
+            lrh.urllib.request.urlopen = original
+        self.assertEqual(dead, set(lrh.THUMBNAIL_BASES))
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)
@@ -686,6 +699,9 @@ class RealFixtureTest(unittest.TestCase):
             lrh.derive_name(i).lower() for i in raw["items"]
             if i.get("path") and i.get("core_path") not in ("", "DETECT")
         })
+        # swtrilgy + swta_dc_v1.0.1 merge via directory title
+        # (both Star Wars Trilogy Arcade) even with arcade titles off.
+        expected -= 1
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             argv = [

@@ -1055,6 +1055,7 @@ def dead_bases(args) -> set:
         url = base.format(
             system=urllib.parse.quote(system),
             system_underscored=urllib.parse.quote(system.replace(" ", "_")),
+            kind="Named_Boxarts",
             name=urllib.parse.quote(name),
         )
         try:
