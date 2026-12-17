@@ -105,7 +105,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
-            "--no-libretro-art", "--no-launchbox-art",
+            "--no-libretro-art", "--no-launchbox-art", "--no-arcade-titles",
             "--keep-missing",
             "--init-db",
             *extra,
@@ -345,7 +345,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--lutris-api", api,
-            "--no-libretro-art", "--no-launchbox-art",
+            "--no-libretro-art", "--no-launchbox-art", "--no-arcade-titles",
             "--keep-missing",
             "--init-db", *extra,
         ]
@@ -462,7 +462,7 @@ class SyncTest(unittest.TestCase):
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
             "--keep-missing",
-            "--no-launchbox-art",
+            "--no-launchbox-art", "--no-arcade-titles",
             "--thumbnails-base", base,
             "--init-db",
         ]
@@ -509,7 +509,7 @@ class SyncTest(unittest.TestCase):
             "--state", str(self.state),
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
-            "--no-name-match", "--no-libretro-art", "--no-launchbox-art", "--init-db",
+            "--no-name-match", "--no-libretro-art", "--no-launchbox-art", "--no-arcade-titles", "--init-db",
         ]
         self.assertEqual(lrh.main(argv), 0)
         self.assertEqual([g["name"] for g in self.games()], ["good"])
@@ -582,6 +582,49 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(cover.exists())
         self.assertEqual(cover.read_bytes(), jpeg)
 
+    def test_arcade_shortname_resolution(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                query = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query)
+                if query.get("game_name") == ["lastbrnx"]:
+                    body = json.dumps({"result": [{
+                        "title": "Last Bronx (Export, Revision A)",
+                        "short_title": "Last Bronx",
+                    }]}).encode()
+                    self.send_response(200); self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404); self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        old_api = lrh.ARCADE_DB_API
+        lrh.ARCADE_DB_API = f"http://127.0.0.1:{server.server_port}/api"
+        self.addCleanup(setattr, lrh, "ARCADE_DB_API", old_api)
+        items = [{"path": "/roms/lastbrnx.zip", "label": "",
+                  "core_path": "/cores/mame_libretro.so",
+                  "core_name": "Arcade (MAME)", "crc32": "", "db_name": ""}]
+        write_lpl(self.lpl, items)
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--no-name-match", "--no-libretro-art", "--no-launchbox-art",
+            "--keep-missing", "--init-db",
+        ]
+        self.assertEqual(lrh.main(argv), 0)
+        game = self.games()[0]
+        self.assertEqual(game["name"], "Last Bronx")
+        self.assertEqual(game["slug"], "last-bronx")
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)
@@ -607,7 +650,7 @@ class RealFixtureTest(unittest.TestCase):
                 "--retroarch", "/usr/bin/retroarch",
                 "--runtime-logs", str(root / "logs"),
                 "--no-name-match",
-                "--no-libretro-art", "--no-launchbox-art",
+                "--no-libretro-art", "--no-launchbox-art", "--no-arcade-titles",
             "--keep-missing",
                 "--init-db",
             ]

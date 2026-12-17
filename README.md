@@ -96,6 +96,14 @@ WantedBy=timers.target
   directory as working dir (derived from the playlist path, e.g.
   `~/.config/retroarch`; `--working-dir` overrides), not each ROM's
   directory.
+- **Arcade shortnames.** Single-token names on arcade cores (MAME,
+  FBNeo, Supermodel, Naomi/Model 3/Atomiswave) are resolved to full
+  titles via the [Arcade Database](https://adb.arcadeitalia.net/)
+  (`lastbrnx` -> Last Bronx, `vf2` -> Virtua Fighter 2), cached in the
+  state file. The full title feeds lutris.net matching, LaunchBox
+  search, and thumbnail names, dedupes same-title entries, and becomes
+  the display name if nothing else matches. `--no-arcade-titles`
+  disables it.
 - **Real names + coverart.** Each game is matched against the
   [lutris.net games database](https://lutris.net/games): the ROM name is
   cleaned (`Virtua Fighter 3tb (US)[RDC]` -> `Virtua Fighter 3tb`, with

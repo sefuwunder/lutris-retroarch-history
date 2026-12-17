@@ -759,6 +759,8 @@ def match_entry(entry: dict, api_base: str, threshold: float,
     """Match one entry; returns match dict, None (no match), or "error"."""
     stem_title = clean_title(entry["name"])
     titles = [stem_title]
+    if entry.get("arcade_title"):
+        titles = [entry["arcade_title"]]
     if " " not in stem_title:
         # Cryptic stem (vf5, arashi, lastbrnx): the containing directory
         # often carries the real title. Walk up from this copy and any
@@ -802,6 +804,7 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
         state.pop("libretro_art", None)
         state.pop("libretro_art_v2", None)
         state.pop("launchbox_art", None)
+        state.pop("arcade_titles", None)
     query_cache: dict = {}
     matched = unmatched = 0
     for ident, entry in entries.items():
@@ -820,6 +823,74 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
         else:
             unmatched += 1
     return matched, unmatched
+
+
+# --------------------------------------------------------------------------
+# arcade shortname -> full title (Arcade Database)
+#
+# Arcade ROMs carry MAME set names (lastbrnx, vf2, fvipers2) that no
+# title search can match. When the name is a single token and the core is
+# an arcade core, resolve it via adb.arcadeitalia.net's scraper API
+# (query_mame) to the full title ("Last Bronx"), which then feeds
+# lutris.net matching, LaunchBox search, thumbnail names, and -- if those
+# still fail -- the display name itself. Cached in the state file.
+# --------------------------------------------------------------------------
+
+ARCADE_DB_API = "https://adb.arcadeitalia.net/service_scraper.php"
+_ARCADE_CORE = re.compile(r"mame|fbneo|finalburn|supermodel", re.I)
+
+
+def is_arcade_shortname(entry: dict) -> bool:
+    if " " in clean_title(entry["name"]):
+        return False
+    if _ARCADE_CORE.search(entry.get("core_name", "")):
+        return True
+    if entry.get("platform") == "Arcade":
+        return True
+    return any(tag in entry.get("db_name", "")
+               for tag in ("Naomi", "Model 3", "Atomiswave", "MAME"))
+
+
+def resolve_arcade_title(entry: dict, state: dict) -> str | None:
+    cache: dict = state.setdefault("arcade_titles", {})
+    stem = Path(entry["path"].split("#", 1)[0]).stem
+    if stem in cache:
+        return cache[stem]
+    query = urllib.parse.urlencode(
+        {"ajax": "query_mame", "game_name": stem})
+    request = urllib.request.Request(
+        f"{ARCADE_DB_API}?{query}",
+        headers={"User-Agent": "lutris-retroarch-history/1.0",
+                 "Accept-Encoding": "gzip"})
+    title = None
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                import gzip
+                data = gzip.decompress(data)
+        result = (json.loads(data.decode("utf-8")) or {}).get("result") or []
+        if result:
+            title = (result[0].get("short_title")
+                     or re.sub(r"\s*\([^)]*\)\s*$", "",
+                               result[0].get("title") or "")).strip() or None
+    except (OSError, ValueError):
+        return None  # transient failure: do not cache
+    cache[stem] = title
+    return title
+
+
+def resolve_arcade_titles(entries: dict, state: dict, args):
+    todo = [e for e in entries.values() if is_arcade_shortname(e)]
+    if not todo:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        titles = list(pool.map(
+            lambda e: resolve_arcade_title(e, state), todo))
+    for entry, title in zip(todo, titles):
+        if title:
+            entry["arcade_title"] = title
+            print(f"  arcade title: {entry['name']} -> {title}")
 
 
 def download_art(match: dict, slug: str, lutris_data: Path):
@@ -909,7 +980,9 @@ def thumbnail_names(entry: dict) -> list[str]:
     if entry.get("label"):
         add(entry["label"])
     match = entry.get("match")
-    for base in [match["name"] if match else "", clean_title(entry["name"])]:
+    for base in [match["name"] if match else "",
+                 entry.get("arcade_title", ""),
+                 clean_title(entry["name"])]:
         if base:
             for suffix in _REGION_SUFFIXES:
                 add(base + suffix)
@@ -1098,6 +1171,7 @@ def fetch_launchbox_cover(entry: dict, slug: str, lutris_data: Path,
         titles = []
         match = entry.get("match")
         for title in [match["name"] if match else "",
+                      entry.get("arcade_title", ""),
                       clean_title(entry["name"]),
                       entry.get("label", "")]:
             if title and title not in titles:
@@ -1202,6 +1276,18 @@ def sync(args) -> int:
     state = load_state(state_path)
     managed: dict = state["games"]
 
+    if not args.no_arcade_titles:
+        resolve_arcade_titles(entries, state, args)
+        seen_titles: set[str] = set()
+        for ident in list(entries):
+            title = entries[ident].get("arcade_title")
+            if title and normalize_title(title) in seen_titles:
+                print(f"  deduped: {entries[ident]['name']} "
+                      f"(same game as {title})")
+                del entries[ident]
+            elif title:
+                seen_titles.add(normalize_title(title))
+
     if not args.no_name_match:
         matched, unmatched = resolve_matches(entries, state, args)
         print(f"name matching: {matched} matched on lutris.net, "
@@ -1220,7 +1306,9 @@ def sync(args) -> int:
 
     def display_name(entry: dict) -> str:
         match = entry.get("match")
-        return match["name"] if match else entry["name"]
+        if match:
+            return match["name"]
+        return entry.get("arcade_title") or entry["name"]
 
     if args.dry_run:
         # Read-only pass: report what a real run would do.
@@ -1270,7 +1358,8 @@ def sync(args) -> int:
 
                 match = entry.get("match")
                 if row is None:
-                    base_slug = match["slug"] if match else slugify(entry["name"])
+                    base_slug = match["slug"] if match \
+                        else slugify(display_name(entry))
                     slug = unique_slug(base_slug, taken_slugs, ident)
                     taken_slugs.add(slug)
                     configpath = f"{slug}-{now}"
@@ -1362,11 +1451,11 @@ def sync(args) -> int:
                         fixes["installed"] = 1
                     if row.get("directory") != working_dir:
                         fixes["directory"] = working_dir
-                    if match and row.get("name") == record.get("name") \
-                            and row.get("name") != match["name"]:
-                        fixes["name"] = match["name"]
-                        fixes["sortname"] = match["name"]
-                        record["name"] = match["name"]
+                    if row.get("name") == record.get("name") \
+                            and row.get("name") != display_name(entry):
+                        fixes["name"] = display_name(entry)
+                        fixes["sortname"] = display_name(entry)
+                        record["name"] = display_name(entry)
                     if match and match.get("year") and not row.get("year"):
                         fixes["year"] = match["year"]
                     if fixes:
@@ -1488,6 +1577,9 @@ def main(argv=None) -> int:
                    help="do not use libretro thumbnails "
                         "(thumbnails.libretro.com) as a secondary "
                         "coverart source")
+    p.add_argument("--no-arcade-titles", action="store_true",
+                   help="do not resolve arcade shortnames (lastbrnx) to "
+                        "full titles via the Arcade Database")
     p.add_argument("--no-launchbox-art", action="store_true",
                    help="do not use the LaunchBox Games Database "
                         "(gamesdb.launchbox-app.com) as a boxart source")
