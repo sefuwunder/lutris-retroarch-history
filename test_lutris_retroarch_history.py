@@ -684,6 +684,19 @@ class SyncTest(unittest.TestCase):
             lrh.urllib.request.urlopen = original
         self.assertEqual(dead, set(lrh.THUMBNAIL_BASES))
 
+    def test_stale_match_cache_rematches_with_arcade_title(self):
+        api = self.start_fake_lutris()
+        entry = {"identity": "abc", "name": "vf3",
+                 "path": "/roms/vf3.zip", "core_name": "Sega - Model 3",
+                 "arcade_title": "Virtua Fighter 3"}
+        state = {"name_matches": {"abc:": None}}  # cached miss, pre-title
+        import types
+        args = types.SimpleNamespace(
+            refresh_names=False, lutris_api=api, match_threshold=0.85)
+        matched, _ = lrh.resolve_matches({"abc": entry}, state, args)
+        self.assertEqual(matched, 1)
+        self.assertEqual(entry["match"]["slug"], "virtua-fighter-3")
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)

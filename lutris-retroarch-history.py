@@ -76,7 +76,7 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 
 HOME = Path.home()
-DEFAULT_LPL = HOME / ".config/retroarch/content_history.lpl"
+DEFAULT_LPL = HOME / ".config/retroarch/playlists/content_history.lpl"
 DEFAULT_RUNTIME_LOGS = HOME / ".config/retroarch/logs"
 DEFAULT_LUTRIS_DATA = HOME / ".local/share/lutris"      # pga.db lives here
 DEFAULT_LUTRIS_CONFIG = HOME / ".config/lutris"         # games/*.yml here
@@ -250,6 +250,7 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
     entries: dict[str, dict] = {}
     warnings = []
     invalid: list[tuple[str, str]] = []
+    invalid_paths: list[tuple[str, str]] = []
     for item in items:
         path = (item.get("path") or "").strip()
         core_path = (item.get("core_path") or "").strip() or default_core
@@ -276,6 +277,7 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
         exists = reason is None
         if reason and skip_missing:
             invalid.append((derive_name(item), reason))
+            invalid_paths.append((derive_name(item).lower(), path))
             continue
         entries[ident] = {
             "identity": ident,
@@ -349,6 +351,11 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
             seen_keys.add(key)
             kept[ident] = entry
         entries = kept
+    for entry in entries.values():
+        for name_lower, path in invalid_paths:
+            if name_lower == entry["name"].lower() \
+                    and path not in entry.get("alt_paths", []):
+                entry.setdefault("alt_paths", []).append(path)
     if limit:
         entries = dict(list(entries.items())[:limit])
     # Disambiguate display names that collide inside the managed set
@@ -822,8 +829,10 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
     query_cache: dict = {}
     matched = unmatched = 0
     for ident, entry in entries.items():
-        if ident in cache:
-            entry["match"] = cache[ident]
+        hint = entry.get("arcade_title") or entry.get("dir_title") or ""
+        cache_key = ident + ":" + normalize_title(hint)
+        if cache_key in cache:
+            entry["match"] = cache[cache_key]
         else:
             result = match_entry(entry, args.lutris_api,
                                  args.match_threshold, query_cache)
@@ -831,7 +840,7 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
                 entry["match"] = None  # retry next run; do not cache
             else:
                 entry["match"] = result
-                cache[ident] = result
+                cache[cache_key] = result
         if entry.get("match"):
             matched += 1
         else:
