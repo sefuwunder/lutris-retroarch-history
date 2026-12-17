@@ -115,13 +115,13 @@ class SyncTest(unittest.TestCase):
     def test_create_and_idempotent(self):
         self.assertEqual(self.run_sync(), 0)
         games = self.games()
-        # 6 items, one DETECT-core skipped -> 5 games; lastbrnx twice.
-        self.assertEqual(len(games), 5)
+        # 6 items, one DETECT-core skipped, lastbrnx deduped -> 4 games.
+        self.assertEqual(len(games), 4)
         self.assertTrue(all(g["runner"] == "linux" for g in games))
         self.assertTrue(all(g["installed"] == 1 for g in games))
         names = [g["name"] for g in games]
-        self.assertIn("lastbrnx (MAME)", names)
-        self.assertIn("lastbrnx (MAME 2003-Plus)", names)
+        self.assertIn("lastbrnx", names)  # most recent core (MAME) kept
+        self.assertNotIn("lastbrnx (MAME 2003-Plus)", names)
         self.assertIn("Sega_Rally_Revo_USA_PSP", names)  # archive member stem
         self.assertIn("Virtua Fighter 3tb (US)[RDC]", names)
         self.assertIn("My Labelled Game (1999)", names)
@@ -135,7 +135,7 @@ class SyncTest(unittest.TestCase):
         cat = conn.execute(
             "SELECT name FROM categories").fetchone()[0]
         conn.close()
-        self.assertEqual(links, 5)
+        self.assertEqual(links, 4)
         self.assertEqual(cat, "RetroArch History")
         # YAML files exist and args round-trip through shlex
         for g in games:
@@ -159,19 +159,19 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(played, sorted(played, reverse=True))
         # second run: no changes
         self.assertEqual(self.run_sync(), 0)
-        self.assertEqual(len(self.games()), 5)
+        self.assertEqual(len(self.games()), 4)
 
     def test_prune_and_no_prune(self):
         self.run_sync()
         write_lpl(self.lpl, SAMPLE_ITEMS[:4])  # labelled game ages out
         self.run_sync("--no-prune")
-        self.assertEqual(len(self.games()), 5)
+        self.assertEqual(len(self.games()), 4)
         self.run_sync()
         games = self.games()
-        self.assertEqual(len(games), 4)
+        self.assertEqual(len(games), 3)
         self.assertNotIn("My Labelled Game (1999)", [g["name"] for g in games])
         yamls = list((self.config / "games").glob("*.yml"))
-        self.assertEqual(len(yamls), 4)
+        self.assertEqual(len(yamls), 3)
 
     def test_unmanaged_game_untouched_and_slug_collision(self):
         # An unmanaged game already owns the slug the script would pick.
@@ -180,7 +180,7 @@ class SyncTest(unittest.TestCase):
         conn.executescript(lrh.INIT_SCHEMA)
         conn.execute(
             "INSERT INTO games (name, slug, runner, installed, configpath) "
-            "VALUES ('lastbrnx (MAME)', 'lastbrnx-mame', 'wine', 1, 'mine-1')"
+            "VALUES ('lastbrnx', 'lastbrnx', 'wine', 1, 'mine-1')"
         )
         conn.commit()
         conn.close()
@@ -188,13 +188,13 @@ class SyncTest(unittest.TestCase):
         games = self.games()
         wine = [g for g in games if g["runner"] == "wine"]
         self.assertEqual(len(wine), 1)
-        self.assertEqual(wine[0]["slug"], "lastbrnx-mame")
+        self.assertEqual(wine[0]["slug"], "lastbrnx")
         managed = [g for g in games if g["runner"] == "linux"]
-        self.assertEqual(len(managed), 5)
+        self.assertEqual(len(managed), 4)
         slugs = [g["slug"] for g in games]
         self.assertEqual(len(slugs), len(set(slugs)))
-        collided = next(g for g in managed if g["name"] == "lastbrnx (MAME)")
-        self.assertTrue(collided["slug"].startswith("lastbrnx-mame-ra-"))
+        collided = next(g for g in managed if g["name"] == "lastbrnx")
+        self.assertTrue(collided["slug"].startswith("lastbrnx-ra-"))
 
     def test_user_edits_preserved_launch_lines_repaired(self):
         self.run_sync()
@@ -233,6 +233,18 @@ class SyncTest(unittest.TestCase):
         self.assertFalse((self.data / "pga.db").exists())
         self.assertFalse(self.state.exists())
 
+    def test_dedup_modes(self):
+        self.run_sync("--dedup", "none")
+        names = [g["name"] for g in self.games()]
+        self.assertEqual(len(names), 5)  # lastbrnx twice, disambiguated
+        self.assertIn("lastbrnx (MAME)", names)
+        self.assertIn("lastbrnx (MAME 2003-Plus)", names)
+        # switching back to name dedup prunes the duplicate
+        self.run_sync()
+        names = [g["name"] for g in self.games()]
+        self.assertEqual(len(names), 4)
+        self.assertIn("lastbrnx", [n.split(" (")[0] for n in names])
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)
@@ -245,7 +257,7 @@ class RealFixtureTest(unittest.TestCase):
         fixture = Path(os.environ["RA_HISTORY_FIXTURE"])
         raw = json.loads(fixture.read_text(encoding="utf-8"))
         expected = len({
-            (i["path"], i["core_path"]) for i in raw["items"]
+            lrh.derive_name(i).lower() for i in raw["items"]
             if i.get("path") and i.get("core_path") not in ("", "DETECT")
         })
         with tempfile.TemporaryDirectory() as tmp:

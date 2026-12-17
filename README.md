@@ -1,17 +1,18 @@
 # lutris-retroarch-history
 
-Mirror RetroArch's play history into Lutris. Every distinct
-(content path, core) pair in `content_history.lpl` becomes one Lutris game
-on the built-in **linux** runner, launching:
+Mirror RetroArch's play history into Lutris. Each game in
+`content_history.lpl` becomes one Lutris game on the built-in **linux**
+runner, launching:
 
 ```
 retroarch -L <core> <content>
 ```
 
-with the exact core RetroArch last used for that content — so `lastbrnx.zip`
-under MAME and under MAME 2003-Plus are two Lutris entries, and Lindbergh
-linuxloader entries keep working as-is. Managed games are filed under a
-**RetroArch History** category in Lutris.
+with the exact core RetroArch last used for it. Duplicate history entries
+for the same game — `lastbrnx.zip` under MAME and MAME 2003-Plus, three
+copies of `vf5` — dedupe to the most recent occurrence (`--dedup path`
+keeps one per content path, `--dedup none` one per path+core pair).
+Managed games are filed under a **RetroArch History** category in Lutris.
 
 Stdlib-only Python 3.9+. No dependencies.
 
@@ -26,6 +27,7 @@ Stdlib-only Python 3.9+. No dependencies.
 ./lutris-retroarch-history.py --limit 25       # 25 most recent entries
 ./lutris-retroarch-history.py --no-prune       # never remove aged-out games
 ./lutris-retroarch-history.py --skip-missing   # skip unmounted-drive paths
+./lutris-retroarch-history.py --dedup none     # keep same game per core
 ```
 
 Flatpak RetroArch:

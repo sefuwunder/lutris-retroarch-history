@@ -2,15 +2,17 @@
 """Maintain a set of Lutris "linux" runner games from RetroArch history.
 
 Reads RetroArch's content_history.lpl (the rolling most-recently-played
-playlist) and mirrors it into Lutris: every distinct (content path, core)
-pair becomes one Lutris game using the built-in `linux` runner, launching
+playlist) and mirrors it into Lutris: each game becomes one Lutris game
+using the built-in `linux` runner, launching
 
     retroarch -L <core> <content>
 
-so the exact core RetroArch last used for that content is preserved.
-Re-running is idempotent: new history entries are added, launch lines are
-repaired if they drift, and managed games whose entry has aged out of the
-history playlist are pruned.
+with the exact core RetroArch last used for it. Duplicate history entries
+for the same game (same title under different cores, or copies in
+different directories) are deduped to the most recent occurrence;
+--dedup path|none relaxes that. Re-running is idempotent: new history
+entries are added, launch lines are repaired if they drift, and managed
+games whose entry has aged out of the history playlist are pruned.
 
 Safety rules:
   * Only games this script created are ever modified or deleted. They are
@@ -150,11 +152,18 @@ def derive_year(name: str):
     return int(m.group(1)) if m else None
 
 
-def load_history(lpl_path: Path, limit: int | None, skip_missing: bool):
-    """Return (ordered dict identity -> entry, warnings list).
+def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
+                 dedup: str = "name"):
+    """Return (ordered dict identity -> entry, warnings, dropped list).
 
-    History order is most-recent-first; first occurrence of an identity
-    wins. Entries without a usable core are skipped with a warning.
+    History order is most-recent-first; first occurrence wins. Entries
+    without a usable core are skipped with a warning. Dedup modes:
+      name -- one entry per game title (label/filename stem), so the same
+              game under different cores or in different directories
+              collapses to its most recent occurrence (default)
+      path -- one entry per content path, any core
+      none -- one entry per (path, core) pair
+    Dropped duplicates are returned as (name, core_name) for reporting.
     """
     raw = json.loads(lpl_path.read_text(encoding="utf-8"))
     items = raw.get("items") or []
@@ -190,13 +199,31 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool):
             "platform": derive_platform(item),
             "exists": exists,
         }
-        if limit and len(entries) >= limit:
-            break
     if missing and not skip_missing:
         warnings.append(
             f"{missing} content path(s) not currently on disk "
             "(unmounted drive?) -- added anyway; see --skip-missing"
         )
+    # Dedup: keep the most recent occurrence of each game. Identity stays
+    # the kept entry's (path, core) hash, so a game already managed in
+    # Lutris keeps its row; dropped duplicates become prunes.
+    dropped: list[tuple[str, str]] = []
+    if dedup != "none":
+        seen_keys: set[str] = set()
+        kept: dict[str, dict] = {}
+        for ident, entry in entries.items():
+            if dedup == "name":
+                key = re.sub(r"\s+", " ", entry["name"].strip().lower())
+            else:  # path
+                key = entry["path"]
+            if key in seen_keys:
+                dropped.append((entry["name"], entry["core_name"]))
+                continue
+            seen_keys.add(key)
+            kept[ident] = entry
+        entries = kept
+    if limit:
+        entries = dict(list(entries.items())[:limit])
     # Disambiguate display names that collide inside the managed set
     # (same content, different cores) with the core's short name.
     by_name: dict[str, list[dict]] = {}
@@ -253,7 +280,7 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool):
         for e, tag in zip(group, tags):
             if tag:
                 e["name"] = f"{e['name']} — {tag}"
-    return entries, warnings
+    return entries, warnings, dropped
 
 
 # --------------------------------------------------------------------------
@@ -506,9 +533,13 @@ def sync(args) -> int:
               "or pass --init-db", file=sys.stderr)
         return 2
 
-    entries, warnings = load_history(lpl_path, args.limit, args.skip_missing)
+    entries, warnings, dropped = load_history(
+        lpl_path, args.limit, args.skip_missing, args.dedup
+    )
     for w in warnings:
         print(f"warning: {w}", file=sys.stderr)
+    for name, core_name in dropped:
+        print(f"  deduped: {name} [{core_name}] (kept most recent)")
 
     retroarch = args.retroarch or shutil.which("retroarch") or "retroarch"
     state = load_state(state_path)
@@ -679,6 +710,11 @@ def main(argv=None) -> int:
                         f"'{DEFAULT_CATEGORY}'; empty string disables)")
     p.add_argument("--limit", type=int, default=None,
                    help="only mirror the N most recent history entries")
+    p.add_argument("--dedup", choices=["name", "path", "none"], default="name",
+                   help="collapse duplicate history entries, keeping the "
+                        "most recent: name = one entry per game title "
+                        "(default), path = one per content path, "
+                        "none = one per (path, core) pair")
     p.add_argument("--no-prune", action="store_true",
                    help="never remove managed games that left the history")
     p.add_argument("--skip-missing", action="store_true",
