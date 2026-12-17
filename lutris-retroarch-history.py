@@ -76,7 +76,7 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 
 HOME = Path.home()
-DEFAULT_LPL = HOME / ".config/retroarch/playlists/content_history.lpl"
+DEFAULT_LPL = HOME / ".config/retroarch/content_history.lpl"
 DEFAULT_RUNTIME_LOGS = HOME / ".config/retroarch/logs"
 DEFAULT_LUTRIS_DATA = HOME / ".local/share/lutris"      # pga.db lives here
 DEFAULT_LUTRIS_CONFIG = HOME / ".config/lutris"         # games/*.yml here
