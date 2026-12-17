@@ -431,7 +431,8 @@ class SyncTest(unittest.TestCase):
             def _handle(self):
                 path = urllib.parse.unquote(
                     urllib.parse.urlparse(self.path).path)
-                if path.endswith(
+                if path.endswith("/Named_Snaps/lastbrnx.png") or \
+                        path.endswith(
                         "/Named_Boxarts/Virtua Fighter 3tb (US)[RDC].png"):
                     if self.command == "HEAD":
                         self.send_response(200)
@@ -451,7 +452,7 @@ class SyncTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         base = (f"http://127.0.0.1:{server.server_port}"
-                "/{system}/Named_Boxarts/{name}.png")
+                "/{system}/{kind}/{name}.png")
         argv = [
             "--lpl", str(self.lpl),
             "--lutris-data", str(self.data),
@@ -472,9 +473,12 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(cover.read_bytes(), png)
         # unmatched games got no art, and probes are cached in state
         state = json.loads(self.state.read_text())
-        self.assertEqual(len(state["libretro_art"]), 4)
+        self.assertEqual(len(state["libretro_art_v2"]), 4)
         self.assertEqual(
-            sum(1 for v in state["libretro_art"].values() if v), 1)
+            sum(1 for v in state["libretro_art_v2"].values() if v), 2)
+        lastbrnx = next(g for g in self.games() if g["name"] == "lastbrnx")
+        snap = self.data / "coverart" / f"{lastbrnx['slug']}.jpg"
+        self.assertTrue(snap.exists())  # Named_Snaps fallback
 
     def test_missing_or_invalid_rom_removed(self):
         roms = Path(self.tmp.name) / "roms"

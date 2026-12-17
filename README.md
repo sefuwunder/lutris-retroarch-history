@@ -110,7 +110,8 @@ WantedBy=timers.target
   ROM name, and a game you rename in Lutris yourself is never renamed
   back. `--no-name-match` disables all of it. When lutris.net has no
   coverart (or no match), boxart falls back to the libretro thumbnails
-  collection (`thumbnails.libretro.com`, with its GitHub mirror second —
+  collection (`thumbnails.libretro.com`, with its GitHub mirror second;
+  `Named_Boxarts`, then `Named_Titles`, then `Named_Snaps` —
   the host itself 404s everything as of Dec 2026, so an availability
   probe skips it until it recovers), matched by verbatim ROM name, label,
   and title+region variants under the game's system. Probe results are

@@ -800,6 +800,7 @@ def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
     if args.refresh_names:
         cache.clear()
         state.pop("libretro_art", None)
+        state.pop("libretro_art_v2", None)
     query_cache: dict = {}
     matched = unmatched = 0
     for ident, entry in entries.items():
@@ -860,10 +861,13 @@ def download_art(match: dict, slug: str, lutris_data: Path):
 # --------------------------------------------------------------------------
 
 THUMBNAIL_BASES = [
-    "https://thumbnails.libretro.com/{system}/Named_Boxarts/{name}.png",
+    "https://thumbnails.libretro.com/{system}/{kind}/{name}.png",
     "https://raw.githubusercontent.com/libretro-thumbnails/"
-    "{system_underscored}/master/Named_Boxarts/{name}.png",
+    "{system_underscored}/master/{kind}/{name}.png",
 ]
+# Boxart first; title screens and snapshots fill gaps (arcade and
+# homebrew often have snaps but no box).
+THUMBNAIL_KINDS = ["Named_Boxarts", "Named_Titles", "Named_Snaps"]
 _REGION_SUFFIXES = ["", " (USA)", " (Europe)", " (Japan)", " (World)"]
 
 
@@ -884,6 +888,8 @@ def thumbnail_systems(entry: dict) -> list[str]:
                 candidate = f"{manufacturer} - {sub.strip()}"
                 if candidate not in systems:
                     systems.append(candidate)
+        elif "MAME" in core or entry.get("platform") == "Arcade":
+            systems.append("MAME")
     return systems[:3]
 
 
@@ -952,7 +958,7 @@ def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
     dest = lutris_data / "coverart" / f"{slug}.jpg"
     if dest.exists():
         return False
-    cache: dict = state.setdefault("libretro_art", {})
+    cache: dict = state.setdefault("libretro_art_v2", {})
     ident = entry["identity"]
     if ident in cache:
         url = cache[ident]
@@ -961,15 +967,17 @@ def fetch_libretro_cover(entry: dict, slug: str, lutris_data: Path,
         bases = [args.thumbnails_base] if args.thumbnails_base \
             else THUMBNAIL_BASES
         candidates = []
-        for system in thumbnail_systems(entry):
-            for name in thumbnail_names(entry):
-                for base in bases:
-                    candidates.append((base, base.format(
-                        system=urllib.parse.quote(system),
-                        system_underscored=urllib.parse.quote(
-                            system.replace(" ", "_")),
-                        name=urllib.parse.quote(name),
-                    )))
+        for kind in THUMBNAIL_KINDS:
+            for system in thumbnail_systems(entry):
+                for name in thumbnail_names(entry):
+                    for base in bases:
+                        candidates.append((base, base.format(
+                            system=urllib.parse.quote(system),
+                            system_underscored=urllib.parse.quote(
+                                system.replace(" ", "_")),
+                            kind=kind,
+                            name=urllib.parse.quote(name),
+                        )))
     for base, url in candidates:
         if base is not None and base in dead_bases(args):
             continue
@@ -1343,7 +1351,7 @@ def main(argv=None) -> int:
                         "coverart source")
     p.add_argument("--thumbnails-base", default=None,
                    help="override libretro thumbnails URL template with "
-                        "{system}/{name} placeholders")
+                        "{system}/{kind}/{name} placeholders")
     p.add_argument("--no-coverart", action="store_true",
                    help="do not download coverart/banner/icon for matched "
                         "games (Lutris can still fetch it by slug)")
