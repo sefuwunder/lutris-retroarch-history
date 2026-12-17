@@ -29,6 +29,8 @@ Stdlib-only Python 3.9+. No dependencies.
 ./lutris-retroarch-history.py --skip-missing   # skip unmounted-drive paths
 ./lutris-retroarch-history.py --dedup none     # keep same game per core
 ./lutris-retroarch-history.py --min-playtime 300  # require 5+ min played
+./lutris-retroarch-history.py --refresh-names  # re-match lutris.net names
+./lutris-retroarch-history.py --no-name-match  # keep ROM names
 ```
 
 Flatpak RetroArch:
@@ -83,6 +85,19 @@ WantedBy=timers.target
   Filtering runs before dedup, so a barely-touched recent copy doesn't
   shadow an older copy with real playtime. Seeded Lutris playtime comes
   from the same runtime log.
+- **Real names + coverart.** Each game is matched against the
+  [lutris.net games database](https://lutris.net/games): the ROM name is
+  cleaned (`Virtua Fighter 3tb (US)[RDC]` -> `Virtua Fighter 3tb`, with
+  search variants like `3tb` -> `3`), cryptic executable stems (`vf5.elf`)
+  fall back to their containing directory's title, and a match above the
+  similarity threshold (`--match-threshold`, default 0.85) supplies the
+  display name, the lutris.net **slug** (so Lutris' own coverart updater
+  works), year, and coverart/banner/icon downloads into Lutris' art dirs
+  (`--no-coverart` to skip downloads). Two entries matching the same slug
+  dedupe to the most recent. Matches are cached in the state file, so
+  only new history entries touch the network; unmatched games keep their
+  ROM name, and a game you rename in Lutris yourself is never renamed
+  back. `--no-name-match` disables all of it.
 - **Recency.** At creation, `lastplayed` is seeded from history order so
   Lutris' recent view mirrors RetroArch's; it is never touched afterwards
   (`--no-seed-lastplayed` disables).

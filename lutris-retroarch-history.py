@@ -23,8 +23,10 @@ Safety rules:
   * In each game's YAML config only the `exe:`/`args:`/`working_dir:` lines
     under `game:` are managed; any other settings you add in Lutris
     (env vars, system options, ...) are preserved.
-  * Game names/platforms are set at creation and never enforced afterwards,
-    so renaming a game in Lutris sticks.
+  * Display names/slugs come from the lutris.net games database when a
+    confident match exists (so coverart lookup works in Lutris), else the
+    ROM name. A game you rename in Lutris yourself is never renamed back.
+    Matches are cached in the state file; --refresh-names re-matches.
   * Mirror semantics: deleting a managed game inside Lutris does not stick
     while its entry is still in the history playlist -- the next sync
     re-adds it. Use --no-prune to only ever add/update.
@@ -51,6 +53,7 @@ Lutris may need a restart to show library changes made behind its back.
 """
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -61,6 +64,9 @@ import sqlite3
 import sys
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -75,6 +81,7 @@ DEFAULT_LUTRIS_DATA = HOME / ".local/share/lutris"      # pga.db lives here
 DEFAULT_LUTRIS_CONFIG = HOME / ".config/lutris"         # games/*.yml here
 DEFAULT_STATE = HOME / ".local/share/lutris-retroarch-history/state.json"
 DEFAULT_CATEGORY = "RetroArch History"
+DEFAULT_LUTRIS_API = "https://lutris.net/api"
 BACKUP_PREFIX = "pga.db.ra-history-bak-"
 BACKUPS_KEPT = 5
 
@@ -313,6 +320,19 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
                 key = entry["path"]
             if key in seen_keys:
                 dropped.append((entry["name"], entry["core_name"]))
+                # Remember dropped copies: their directories may carry
+                # the real title for name matching (vf5.elf in a
+                # "Virtua Fighter 5 Final Showdown" folder).
+                for kept_entry in kept.values():
+                    kept_key = (
+                        re.sub(r"\s+", " ",
+                               kept_entry["name"].strip().lower())
+                        if dedup == "name" else kept_entry["path"]
+                    )
+                    if kept_key == key:
+                        kept_entry.setdefault("alt_paths", []).append(
+                            entry["path"])
+                        break
                 continue
             seen_keys.add(key)
             kept[ident] = entry
@@ -594,6 +614,228 @@ def save_state(path: Path, state: dict):
 
 
 # --------------------------------------------------------------------------
+# lutris.net name matching
+#
+# ROM names ("Virtua Fighter 3tb (US)[RDC]") make poor display names and
+# break Lutris' coverart lookup, which keys on the lutris.net slug. So each
+# entry is matched against the Lutris games database: cleaned title ->
+# search -> best-scoring result above a threshold. A match supplies the
+# display name, slug, year, and coverart/banner/icon URLs. Matches (and
+# non-matches) are cached in the state file, so the network is only touched
+# for new history entries. Unmatched games keep their ROM name.
+# --------------------------------------------------------------------------
+
+_REGION_TOKENS = {"usa", "eur", "jpn", "pal", "ntsc", "world", "en", "jp",
+                  "retail", "proper", "repack"}
+_PLATFORM_TOKEN = re.compile(
+    r"^(psp|psx|ps1|ps2|ps3|gba|gbc|nds|n64|snes|nes|genesis|megadrive|"
+    r"dreamcast|saturn|md)(-.+)?$"
+)
+_VERSION_TOKEN = re.compile(
+    r"^((v|ver\.?)\d+(\.\d+)*|ver\.?|rev\.?)$", re.IGNORECASE)
+
+
+def clean_title(raw: str) -> str:
+    """ROM name -> searchable title: drop tags, versions, region tokens."""
+    title = raw.replace("_", " ").replace("-", " ")
+    title = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", title)
+    title = re.sub(
+        r"\s+for\s+(dreamcast|psp|ps2|ps3|gamecube|saturn|snes|nes|"
+        r"genesis|megadrive|n64|gba|nds)\s*$", "", title, flags=re.IGNORECASE)
+    tokens = []
+    for token in title.split():
+        low = token.lower().strip(".,")
+        if low in _REGION_TOKENS or _PLATFORM_TOKEN.match(low):
+            continue
+        if _VERSION_TOKEN.match(token):
+            continue
+        tokens.append(token.strip(".,"))
+    return " ".join(tokens).strip(" -")
+
+
+def normalize_title(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def title_score(query_title: str, candidate: str) -> float:
+    """0..1 similarity; token order does not matter."""
+    a, b = normalize_title(query_title), normalize_title(candidate)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    sorted_ratio = difflib.SequenceMatcher(
+        None, " ".join(sorted(a.split())), " ".join(sorted(b.split()))
+    ).ratio()
+    return max(ratio, sorted_ratio)
+
+
+def query_variants(title: str) -> list[str]:
+    """Search queries to try, most specific first.
+
+    lutris.net search is strict: "Virtua Fighter 3tb" finds nothing, but
+    "Virtua Fighter 3" finds the game. So after the title itself, try
+    digit+letter tokens reduced to digits (3tb -> 3), then the title
+    minus its last token. Scoring against the full title guards accepts.
+    """
+    variants = [title]
+    camel = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", title)
+    if camel != title:
+        variants.append(camel)
+    reduced = " ".join(
+        re.sub(r"^(\d+)[a-z]+$", r"\1", token, flags=re.IGNORECASE)
+        for token in title.split()
+    )
+    if reduced != title:
+        variants.append(reduced)
+    tokens = title.split()
+    if len(tokens) >= 3:
+        variants.append(" ".join(tokens[:-1]))
+    return variants
+
+
+def lutris_search(api_base: str, query: str, cache: dict) -> list | None:
+    """Search results for query, or None on network failure (not cached)."""
+    if query in cache:
+        return cache[query]
+    url = f"{api_base}/games?{urllib.parse.urlencode({'search': query})}"
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "lutris-retroarch-history/1.0"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"warning: lutris.net search failed ({exc})", file=sys.stderr)
+        return None
+    results = data.get("results") or []
+    cache[query] = results
+    time.sleep(0.2)  # be polite; results are cached across runs
+    return results
+
+
+def best_match(results: list, title: str, threshold: float) -> dict | None:
+    best, best_score = None, 0.0
+    for result in results:
+        names = [result.get("name") or ""]
+        names += [a.get("name") or "" for a in result.get("aliases") or []]
+        score = max(title_score(title, n) for n in names)
+        if score > best_score:
+            best, best_score = result, score
+    # Short single-token titles fuzzy-match dangerously (EBOOT -> Reboot
+    # scores 0.91); demand near-exact for those.
+    if " " not in normalize_title(title) and len(normalize_title(title)) <= 8:
+        threshold = max(threshold, 0.95)
+    if best is None or best_score < threshold:
+        return None
+    return {
+        "name": best.get("name"),
+        "slug": best.get("slug"),
+        "year": best.get("year"),
+        "coverart": best.get("coverart") or "",
+        "banner_url": best.get("banner_url") or "",
+        "icon_url": best.get("icon_url") or "",
+        "score": round(best_score, 3),
+    }
+
+
+def match_entry(entry: dict, api_base: str, threshold: float,
+                cache: dict) -> dict | None | str:
+    """Match one entry; returns match dict, None (no match), or "error"."""
+    stem_title = clean_title(entry["name"])
+    titles = [stem_title]
+    if " " not in stem_title:
+        # Cryptic stem (vf5, arashi, lastbrnx): the containing directory
+        # often carries the real title. Walk up from this copy and any
+        # deduped copies, skipping generic dirs; ancestor titles are
+        # tried before the stem itself.
+        ancestor_titles = []
+        for path in [entry["path"], *entry.get("alt_paths", [])]:
+            parent = Path(path.split("#", 1)[0]).parent
+            for _ in range(6):
+                cleaned = clean_title(parent.name)
+                if " " in cleaned:
+                    if cleaned not in ancestor_titles:
+                        ancestor_titles.append(cleaned)
+                    break
+                if parent.parent == parent:
+                    break
+                parent = parent.parent
+        # If a directory carries a real title, the stem is just an
+        # executable name -- matching it anyway finds coincidental
+        # exact-name games (arashi.exe is VF3tb Online, not "Arashi").
+        if ancestor_titles:
+            titles = ancestor_titles
+    for title in titles:
+        if not title:
+            continue
+        for query in query_variants(title):
+            results = lutris_search(api_base, query, cache)
+            if results is None:
+                return "error"
+            match = best_match(results, title, threshold)
+            if match:
+                return match
+    return None
+
+
+def resolve_matches(entries: dict, state: dict, args) -> tuple[int, int]:
+    """Attach entry["match"] where possible; return (matched, unmatched)."""
+    cache: dict = state.setdefault("name_matches", {})
+    if args.refresh_names:
+        cache.clear()
+    query_cache: dict = {}
+    matched = unmatched = 0
+    for ident, entry in entries.items():
+        if ident in cache:
+            entry["match"] = cache[ident]
+        else:
+            result = match_entry(entry, args.lutris_api,
+                                 args.match_threshold, query_cache)
+            if result == "error":
+                entry["match"] = None  # retry next run; do not cache
+            else:
+                entry["match"] = result
+                cache[ident] = result
+        if entry.get("match"):
+            matched += 1
+        else:
+            unmatched += 1
+    return matched, unmatched
+
+
+def download_art(match: dict, slug: str, lutris_data: Path):
+    """Fetch coverart/banner/icon into Lutris' art dirs if missing.
+
+    Files land under the game's actual slug, so Lutris displays them and
+    its own coverart updater (which keys on the lutris.net slug) can
+    refresh them later. Existing files are never overwritten.
+    """
+    art = [
+        (match.get("coverart"), lutris_data / "coverart" / f"{slug}.jpg"),
+        (match.get("banner_url"), lutris_data / "banners" / f"{slug}.jpg"),
+        (match.get("icon_url"), lutris_data / "icons" / f"{slug}.png"),
+    ]
+    for url, dest in art:
+        if not url or dest.exists():
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "lutris-retroarch-history/1.0"}
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                dest.write_bytes(response.read())
+            print(f"  coverart: {dest.name} <- {url}")
+        except OSError as exc:
+            print(f"warning: coverart download failed for {slug} ({exc})",
+                  file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
 # sync
 # --------------------------------------------------------------------------
 
@@ -648,6 +890,26 @@ def sync(args) -> int:
     state = load_state(state_path)
     managed: dict = state["games"]
 
+    if not args.no_name_match:
+        matched, unmatched = resolve_matches(entries, state, args)
+        print(f"name matching: {matched} matched on lutris.net, "
+              f"{unmatched} unmatched (ROM name kept)")
+        # Same lutris.net slug = same game (vstrik3 + vstrik3c): keep the
+        # most recent, like title dedup. The other becomes a prune.
+        seen_slugs: set[str] = set()
+        for ident in list(entries):
+            match = entries[ident].get("match")
+            if match and match["slug"] in seen_slugs:
+                print(f"  deduped: {entries[ident]['name']} "
+                      f"(same game as {match['name']})")
+                del entries[ident]
+            elif match:
+                seen_slugs.add(match["slug"])
+
+    def display_name(entry: dict) -> str:
+        match = entry.get("match")
+        return match["name"] if match else entry["name"]
+
     if args.dry_run:
         # Read-only pass: report what a real run would do.
         existing_ids = set(managed)
@@ -656,7 +918,10 @@ def sync(args) -> int:
         print(f"dry run: {len(entries)} history entries, "
               f"{len(managed)} managed games")
         for e in adds:
-            print(f"  would add:    {e['name']}  [{e['platform']}]")
+            label = display_name(e)
+            if label != e["name"]:
+                label += f"  (rom: {e['name']})"
+            print(f"  would add:    {label}  [{e['platform']}]")
         if not args.no_prune:
             for g in prunes:
                 print(f"  would prune:  {g.get('name', g.get('slug', '?'))}")
@@ -675,6 +940,7 @@ def sync(args) -> int:
 
     db = LutrisDb(db_path)
     added, updated, pruned, unchanged = [], [], [], 0
+    slug_renamed: set[str] = set()
     try:
         backup_path = db.backup()
         taken_slugs = db.all_slugs()
@@ -690,8 +956,10 @@ def sync(args) -> int:
                 if row and record and row.get("configpath") != record.get("configpath"):
                     row = None
 
+                match = entry.get("match")
                 if row is None:
-                    slug = unique_slug(slugify(entry["name"]), taken_slugs, ident)
+                    base_slug = match["slug"] if match else slugify(entry["name"])
+                    slug = unique_slug(base_slug, taken_slugs, ident)
                     taken_slugs.add(slug)
                     configpath = f"{slug}-{now}"
                     n = 1
@@ -703,8 +971,8 @@ def sync(args) -> int:
                         encoding="utf-8",
                     )
                     values = {
-                        "name": entry["name"],
-                        "sortname": entry["name"],
+                        "name": display_name(entry),
+                        "sortname": display_name(entry),
                         "slug": slug,
                         "platform": entry["platform"],
                         "runner": "linux",
@@ -719,7 +987,8 @@ def sync(args) -> int:
                         if args.seed_lastplayed else None,
                         "installed": 1,
                         "installed_at": now,
-                        "year": derive_year(entry["name"]),
+                        "year": (match or {}).get("year")
+                        or derive_year(entry["name"]),
                         "configpath": configpath,
                         # Seed from the RetroArch runtime log (hours);
                         # Lutris tracks it from here.
@@ -731,12 +1000,36 @@ def sync(args) -> int:
                         "game_id": game_id,
                         "slug": slug,
                         "configpath": configpath,
-                        "name": entry["name"],
+                        "name": display_name(entry),
                         "path": entry["path"],
                         "core_path": entry["core_path"],
                     }
-                    added.append(entry["name"])
+                    added.append(display_name(entry))
                 else:
+                    # Apply a lutris.net match to an existing game: rename
+                    # (only if the user has not renamed it themselves --
+                    # current name still equals the name we last applied)
+                    # and move to the database slug so Lutris' coverart
+                    # updater can find it. Config file follows the slug.
+                    if match and row.get("slug") != match["slug"] \
+                            and match["slug"] not in taken_slugs:
+                        old_configpath = record["configpath"]
+                        suffix = old_configpath[len(record["slug"]):]
+                        new_configpath = f"{match['slug']}{suffix}"
+                        old_file = games_dir / f"{old_configpath}.yml"
+                        if old_file.exists():
+                            old_file.replace(games_dir / f"{new_configpath}.yml")
+                        taken_slugs.discard(record["slug"])
+                        taken_slugs.add(match["slug"])
+                        record["slug"] = match["slug"]
+                        record["configpath"] = new_configpath
+                        db.update_game(record["game_id"], {
+                            "slug": match["slug"],
+                            "configpath": new_configpath,
+                            "updated": now_str,
+                        })
+                        row = db.get_game(record["game_id"])
+                        slug_renamed.add(ident)
                     config_file = games_dir / f"{record['configpath']}.yml"
                     existing = (
                         config_file.read_text(encoding="utf-8")
@@ -745,7 +1038,7 @@ def sync(args) -> int:
                     merged = merge_config(
                         existing, entry, retroarch, args.args_prefix
                     )
-                    changed = merged != existing
+                    changed = merged != existing or ident in slug_renamed
                     if changed:
                         config_file.write_text(merged, encoding="utf-8")
                     fixes = {}
@@ -755,13 +1048,20 @@ def sync(args) -> int:
                         fixes["executable"] = retroarch
                     if not row.get("installed"):
                         fixes["installed"] = 1
+                    if match and row.get("name") == record.get("name") \
+                            and row.get("name") != match["name"]:
+                        fixes["name"] = match["name"]
+                        fixes["sortname"] = match["name"]
+                        record["name"] = match["name"]
+                    if match and match.get("year") and not row.get("year"):
+                        fixes["year"] = match["year"]
                     if fixes:
                         fixes["updated"] = now_str
                         db.update_game(record["game_id"], fixes)
                         changed = True
                     db.link_category(record["game_id"], category_id)
                     if changed:
-                        updated.append(entry["name"])
+                        updated.append(display_name(entry))
                     else:
                         unchanged += 1
 
@@ -777,6 +1077,13 @@ def sync(args) -> int:
                     # else: already gone from Lutris; just forget it.
     finally:
         db.close()
+
+    if not args.no_name_match and not args.no_coverart:
+        for ident, entry in entries.items():
+            match = entry.get("match")
+            record = managed.get(ident)
+            if match and record:
+                download_art(match, record["slug"], lutris_data)
 
     save_state(state_path, state)
     print(f"backup: {backup_path}")
@@ -831,6 +1138,20 @@ def main(argv=None) -> int:
                    help="also skip games with no runtime log (unknown "
                         "playtime); by default only proven-short playtime "
                         "is filtered")
+    p.add_argument("--no-name-match", action="store_true",
+                   help="do not match names against the lutris.net games "
+                        "database; display names stay ROM names")
+    p.add_argument("--refresh-names", action="store_true",
+                   help="discard cached lutris.net matches and re-match "
+                        "every entry")
+    p.add_argument("--match-threshold", type=float, default=0.85,
+                   help="minimum title similarity (0..1) to accept a "
+                        "lutris.net match (default 0.85)")
+    p.add_argument("--lutris-api", default=DEFAULT_LUTRIS_API,
+                   help=f"lutris.net API base (default {DEFAULT_LUTRIS_API})")
+    p.add_argument("--no-coverart", action="store_true",
+                   help="do not download coverart/banner/icon for matched "
+                        "games (Lutris can still fetch it by slug)")
     p.add_argument("--no-prune", action="store_true",
                    help="never remove managed games that left the history")
     p.add_argument("--skip-missing", action="store_true",

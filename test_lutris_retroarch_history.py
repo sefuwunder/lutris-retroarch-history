@@ -14,7 +14,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -101,6 +104,7 @@ class SyncTest(unittest.TestCase):
             "--state", str(self.state),
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--no-name-match",
             "--init-db",
             *extra,
         ]
@@ -292,6 +296,98 @@ class SyncTest(unittest.TestCase):
         yml = (self.config / "games" / f"{games[0]['configpath']}.yml").read_text()
         self.assertIn("/b/game.zip", yml)
 
+    def start_fake_lutris(self):
+        vf3 = {"name": "Virtua Fighter 3", "slug": "virtua-fighter-3",
+               "year": 1999, "aliases": [],
+               "coverart": None, "banner_url": None, "icon_url": None}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/cover.jpg":
+                    body = b"\xff\xd8fake-jpeg"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                query = urllib.parse.parse_qs(parsed.query).get(
+                    "search", [""])[0]
+                results = []
+                if query == "Virtua Fighter 3":
+                    result = dict(vf3)
+                    result["coverart"] = (
+                        f"http://127.0.0.1:{self.server.server_port}/cover.jpg")
+                    results = [result]
+                body = json.dumps(
+                    {"count": len(results), "results": results}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/api"
+
+    def run_sync_matched(self, api, *extra):
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--lutris-api", api,
+            "--init-db", *extra,
+        ]
+        return lrh.main(argv)
+
+    def test_name_matching(self):
+        api = self.start_fake_lutris()
+        self.assertEqual(self.run_sync_matched(api), 0)
+        games = {g["slug"]: g for g in self.games()}
+        # "Virtua Fighter 3tb (US)[RDC]" matched via the 3tb -> 3 variant
+        self.assertIn("virtua-fighter-3", games)
+        vf = games["virtua-fighter-3"]
+        self.assertEqual(vf["name"], "Virtua Fighter 3")
+        self.assertEqual(vf["year"], 1999)
+        cover = self.data / "coverart" / "virtua-fighter-3.jpg"
+        self.assertTrue(cover.exists())
+        # unmatched keeps ROM name/slug
+        self.assertIn("lastbrnx", games)
+        # second run uses the cache: no server needed
+        self.assertEqual(self.run_sync_matched("http://127.0.0.1:1/api"), 0)
+        self.assertIn("virtua-fighter-3",
+                      {g["slug"] for g in self.games()})
+
+    def test_name_match_migration_and_user_rename(self):
+        api = self.start_fake_lutris()
+        self.run_sync()  # ROM names first
+        slugs = {g["slug"] for g in self.games()}
+        self.assertIn("virtua-fighter-3tb-us-rdc", slugs)
+        self.run_sync_matched(api)  # match applies: rename + slug move
+        games = {g["slug"]: g for g in self.games()}
+        self.assertIn("virtua-fighter-3", games)
+        self.assertEqual(games["virtua-fighter-3"]["name"], "Virtua Fighter 3")
+        yml = self.config / "games" / (
+            games["virtua-fighter-3"]["configpath"] + ".yml")
+        self.assertTrue(yml.exists())
+        self.assertTrue(games["virtua-fighter-3"]["configpath"].startswith(
+            "virtua-fighter-3-"))
+        # user renames in Lutris; even a refresh must not rename it back
+        conn = sqlite3.connect(str(self.data / "pga.db"))
+        conn.execute("UPDATE games SET name='My VF3' WHERE slug=?",
+                     ("virtua-fighter-3",))
+        conn.commit(); conn.close()
+        self.run_sync_matched(api, "--refresh-names")
+        games = {g["slug"]: g for g in self.games()}
+        self.assertEqual(games["virtua-fighter-3"]["name"], "My VF3")
+
     def test_limit(self):
         self.run_sync("--limit", "2")
         self.assertEqual(len(self.games()), 2)
@@ -315,6 +411,8 @@ class RealFixtureTest(unittest.TestCase):
                 "--lutris-config", str(root / "config"),
                 "--state", str(root / "state.json"),
                 "--retroarch", "/usr/bin/retroarch",
+                "--runtime-logs", str(root / "logs"),
+                "--no-name-match",
                 "--init-db",
             ]
             self.assertEqual(lrh.main(argv), 0)
