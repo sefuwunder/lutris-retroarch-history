@@ -249,7 +249,7 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
     default_core = (raw.get("default_core_path") or "").strip()
     entries: dict[str, dict] = {}
     warnings = []
-    missing = 0
+    invalid: list[tuple[str, str]] = []
     for item in items:
         path = (item.get("path") or "").strip()
         core_path = (item.get("core_path") or "").strip() or default_core
@@ -261,14 +261,22 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
         ident = identity(path, core_path)
         if ident in entries:
             continue
-        # Existence check only makes sense for plain paths; archive-member
-        # paths check the archive part.
+        # Missing/invalid ROM (or core): not added, and any managed
+        # Lutris entry is pruned by the mirror sync. Archive-member
+        # paths check the archive part. Runs before dedup, so a valid
+        # older copy of the same game still wins.
         fs_path = path.split("#", 1)[0]
-        exists = os.path.exists(fs_path)
-        if not exists:
-            missing += 1
-            if skip_missing:
-                continue
+        reason = None
+        if not os.path.exists(fs_path):
+            reason = f"rom missing: {fs_path}"
+        elif os.path.isfile(fs_path) and os.path.getsize(fs_path) == 0:
+            reason = f"rom empty: {fs_path}"
+        elif not os.path.exists(core_path):
+            reason = f"core missing: {core_path}"
+        exists = reason is None
+        if reason and skip_missing:
+            invalid.append((derive_name(item), reason))
+            continue
         entries[ident] = {
             "identity": ident,
             "path": path,
@@ -280,10 +288,11 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
             "platform": derive_platform(item),
             "exists": exists,
         }
-    if missing and not skip_missing:
+    if invalid and not skip_missing:
         warnings.append(
-            f"{missing} content path(s) not currently on disk "
-            "(unmounted drive?) -- added anyway; see --skip-missing"
+            f"{len(invalid)} missing/invalid entr"
+            f"{'y' if len(invalid) == 1 else 'ies'} added anyway "
+            "(--keep-missing)"
         )
     # Playtime filter, before dedup (see docstring).
     skipped: list[tuple[str, int | None]] = []
@@ -398,7 +407,7 @@ def load_history(lpl_path: Path, limit: int | None, skip_missing: bool,
         for e, tag in zip(group, tags):
             if tag:
                 e["name"] = f"{e['name']} — {tag}"
-    return entries, warnings, dropped, skipped
+    return entries, warnings, dropped, skipped, invalid
 
 
 # --------------------------------------------------------------------------
@@ -1022,8 +1031,8 @@ def sync(args) -> int:
               "or pass --init-db", file=sys.stderr)
         return 2
 
-    entries, warnings, dropped, skipped = load_history(
-        lpl_path, args.limit, args.skip_missing, args.dedup,
+    entries, warnings, dropped, skipped, invalid = load_history(
+        lpl_path, args.limit, not args.keep_missing, args.dedup,
         min_playtime=args.min_playtime,
         runtime_logs_dir=Path(args.runtime_logs).expanduser(),
         skip_unknown_playtime=args.skip_unknown_playtime,
@@ -1037,6 +1046,8 @@ def sync(args) -> int:
             print(f"  skipped: {name} (playtime {seconds}s < {args.min_playtime}s)")
     for name, core_name in dropped:
         print(f"  deduped: {name} [{core_name}] (kept most recent)")
+    for name, reason in dict.fromkeys(invalid):
+        print(f"  removed: {name} ({reason})")
 
     retroarch = args.retroarch or shutil.which("retroarch") or "retroarch"
     # Runner working directory: RetroArch's own directory (derived from
@@ -1338,8 +1349,12 @@ def main(argv=None) -> int:
                         "games (Lutris can still fetch it by slug)")
     p.add_argument("--no-prune", action="store_true",
                    help="never remove managed games that left the history")
+    p.add_argument("--keep-missing", action="store_true",
+                   help="keep games whose ROM or core is missing/invalid; "
+                        "by default they are not added and any managed "
+                        "Lutris entry is removed")
     p.add_argument("--skip-missing", action="store_true",
-                   help="skip entries whose content file is not on disk")
+                   help="(deprecated: now the default)")
     p.add_argument("--no-seed-lastplayed", dest="seed_lastplayed",
                    action="store_false",
                    help="do not seed lastplayed from history order at creation")

@@ -26,7 +26,7 @@ Stdlib-only Python 3.9+. No dependencies.
 ./lutris-retroarch-history.py --dry-run        # report only, write nothing
 ./lutris-retroarch-history.py --limit 25       # 25 most recent entries
 ./lutris-retroarch-history.py --no-prune       # never remove aged-out games
-./lutris-retroarch-history.py --skip-missing   # skip unmounted-drive paths
+./lutris-retroarch-history.py --keep-missing   # keep missing-ROM games
 ./lutris-retroarch-history.py --dedup none     # keep same game per core
 ./lutris-retroarch-history.py --min-playtime 300  # require 5+ min played
 ./lutris-retroarch-history.py --refresh-names  # re-match lutris.net names
@@ -85,6 +85,13 @@ WantedBy=timers.target
   Filtering runs before dedup, so a barely-touched recent copy doesn't
   shadow an older copy with real playtime. Seeded Lutris playtime comes
   from the same runtime log.
+- **Missing/invalid ROMs are removed.** A game whose ROM file is gone
+  (or zero-byte) or whose core is missing is not added, and any managed
+  Lutris entry for it is removed on the next sync (`--keep-missing`
+  restores add-anyway). Filtering runs before dedup, so a valid older
+  copy of the same game still wins. If a whole drive is unmounted its
+  games are removed too — they come back automatically on the next sync
+  after it remounts, and pga.db is backed up before every write.
 - **Working directory.** Managed games run with RetroArch's own
   directory as working dir (derived from the playlist path, e.g.
   `~/.config/retroarch`; `--working-dir` overrides), not each ROM's

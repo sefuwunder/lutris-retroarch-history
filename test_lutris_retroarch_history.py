@@ -106,6 +106,7 @@ class SyncTest(unittest.TestCase):
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
             "--no-libretro-art",
+            "--keep-missing",
             "--init-db",
             *extra,
         ]
@@ -345,6 +346,7 @@ class SyncTest(unittest.TestCase):
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--lutris-api", api,
             "--no-libretro-art",
+            "--keep-missing",
             "--init-db", *extra,
         ]
         return lrh.main(argv)
@@ -458,6 +460,7 @@ class SyncTest(unittest.TestCase):
             "--retroarch", "/usr/bin/retroarch",
             "--runtime-logs", str(Path(self.tmp.name) / "logs"),
             "--no-name-match",
+            "--keep-missing",
             "--thumbnails-base", base,
             "--init-db",
         ]
@@ -472,6 +475,44 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(len(state["libretro_art"]), 4)
         self.assertEqual(
             sum(1 for v in state["libretro_art"].values() if v), 1)
+
+    def test_missing_or_invalid_rom_removed(self):
+        roms = Path(self.tmp.name) / "roms"
+        cores = Path(self.tmp.name) / "cores"
+        roms.mkdir(); cores.mkdir()
+        (cores / "x_libretro.so").write_bytes(b"core")
+        (roms / "good.zip").write_bytes(b"rom")
+        (roms / "empty.zip").write_bytes(b"")
+        def item(path, core="x_libretro.so"):
+            return {"path": str(path), "label": "",
+                    "core_path": str(cores / core),
+                    "core_name": "X (Core)", "crc32": "", "db_name": ""}
+        items = [
+            item(roms / "good.zip"),
+            item(roms / "gone.zip"),                    # rom missing
+            item(roms / "empty.zip"),                   # rom empty
+            item(roms / "good2.zip", "missing.so"),     # core missing
+        ]
+        (roms / "good2.zip").write_bytes(b"rom")
+        write_lpl(self.lpl, items)
+        argv = [
+            "--lpl", str(self.lpl),
+            "--lutris-data", str(self.data),
+            "--lutris-config", str(self.config),
+            "--state", str(self.state),
+            "--retroarch", "/usr/bin/retroarch",
+            "--runtime-logs", str(Path(self.tmp.name) / "logs"),
+            "--no-name-match", "--no-libretro-art", "--init-db",
+        ]
+        self.assertEqual(lrh.main(argv), 0)
+        self.assertEqual([g["name"] for g in self.games()], ["good"])
+        # ROM deleted later -> managed entry removed on next sync
+        (roms / "good.zip").unlink()
+        self.assertEqual(lrh.main(argv), 0)
+        self.assertEqual(self.games(), [])
+        # --keep-missing restores add-anyway
+        self.assertEqual(lrh.main(argv + ["--keep-missing"]), 0)
+        self.assertEqual(len(self.games()), 4)
 
     def test_limit(self):
         self.run_sync("--limit", "2")
@@ -499,6 +540,7 @@ class RealFixtureTest(unittest.TestCase):
                 "--runtime-logs", str(root / "logs"),
                 "--no-name-match",
                 "--no-libretro-art",
+            "--keep-missing",
                 "--init-db",
             ]
             self.assertEqual(lrh.main(argv), 0)
